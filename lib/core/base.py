@@ -263,8 +263,20 @@ def _smpl_hard_losses(trainer, model_output, targets, meta, gt_fit_joint_cam, fi
         sigma_nll = nll.sum() / vj.sum().clamp_min(1.0)
     fit_pose_valid = meta['fit_param_valid'].cuda() * is_valid_fit[:, None]
     fit_shape_valid = is_valid_fit[:, None]
-    smpl_pose_loss = trainer.jotr_param_loss(model_output['smpl_pose'], targets['pose_param'].cuda(),
-                                             fit_pose_valid).mean()
+    if bool(cfg.MODEL.get('v12_rotmat_loss', False)):
+        from models.fusekin_v11 import aa_to_rotmat_safe
+        B_p = fit_pose_valid.shape[0]
+        if 'smpl_rotmat' in model_output:
+            R_pred = model_output['smpl_rotmat'].float()
+        else:
+            R_pred = aa_to_rotmat_safe(model_output['smpl_pose'].float().reshape(-1, 3)).reshape(B_p, 24, 3, 3)
+        with torch.no_grad():
+            R_gt = aa_to_rotmat_safe(targets['pose_param'].cuda().float().reshape(-1, 3)).reshape(B_p, 24, 3, 3)
+            rot_valid = fit_pose_valid.float().reshape(B_p, 24, 3)[:, :, :1, None]
+        smpl_pose_loss = (F.l1_loss(R_pred, R_gt, reduction='none') * rot_valid).mean()
+    else:
+        smpl_pose_loss = trainer.jotr_param_loss(model_output['smpl_pose'], targets['pose_param'].cuda(),
+                                                 fit_pose_valid).mean()
     smpl_shape_loss = trainer.jotr_param_loss(model_output['smpl_shape'], targets['shape_param'].cuda(),
                                               fit_shape_valid).mean()
     mesh_loss = trainer.coordLoss(_mesh_for_loss(trainer.J_regressor, pred_mesh, model_output['smpl_mesh_cam_render']),
@@ -754,8 +766,8 @@ def load_model_weights(model, ckpt_path, skip_prefixes=('pose_lifter.', 'pmce_li
 
     # 3) loc: bo lifter cu, module kien truc cu, key lech shape
     own = model.state_dict()
-    # V8 / V9 / V10 / V11: ten 'smpl_model.shape_head.' / 'vposer.' trung LEGACY_KEY_PARTS cua Student cu -> KHONG loc legacy
-    is_v8 = getattr(model, 'mode', '') in ('v8', 'v9', 'v10', 'v11')
+    # V8 / V9 / V10 / V11 / V12: ten 'smpl_model.shape_head.' / 'vposer.' trung LEGACY_KEY_PARTS cua Student cu -> KHONG loc legacy
+    is_v8 = getattr(model, 'mode', '') in ('v8', 'v9', 'v10', 'v11', 'v12')
     filtered, skipped, legacy, shape_bad = {}, [], [], []
     for k, v in state.items():
         if k.startswith(skip_prefixes):

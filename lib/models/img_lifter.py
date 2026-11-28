@@ -343,8 +343,9 @@ class ImgLifter(nn.Module):
         return total, pred
 
     @torch.no_grad()
-    def sample(self, cond7, feat_j, f8, K=10, S=4, eta=1.0, generator=None):
-        """DDIM, K gia thuyet song song. Tra all_preds (B,K,17,3) met root-relative."""
+    def sample(self, cond7, feat_j, f8, K=10, S=4, eta=1.0, generator=None, return_hidden=False):
+        """DDIM, K gia thuyet song song. Tra all_preds (B,K,17,3) met root-relative
+        (hoac (all_preds, h_last (B,K,17,D)) khi return_hidden=True)."""
         B, J = cond7.shape[0], self.num_joints                              # cond7 co the co 17 + num_ctx diem
         dev = cond7.device
         c_j, img_tok = self.denoiser.encode_cond(cond7, feat_j, f8)
@@ -355,8 +356,13 @@ class ImgLifter(nn.Module):
         times = list(reversed(torch.linspace(-1, T - 1, steps=S + 1).int().tolist()))
         x = torch.randn(B * K, J, 3, device=dev, generator=generator)
         sc = self.scale
+        h_last = None
         for time, time_next in zip(times[:-1], times[1:]):
             t = torch.full((B * K,), time, device=dev, dtype=torch.long)
+            if time_next < 0 and return_hidden:
+                p0, h_last = self._x0(x.clamp(-1.1 * sc, 1.1 * sc) / sc, t, c_j, img_tok, log_b, return_hidden=True)
+                x = (p0 * sc).clamp(-1.1 * sc, 1.1 * sc)
+                break
             x0 = (self._x0(x.clamp(-1.1 * sc, 1.1 * sc) / sc, t, c_j, img_tok, log_b) * sc).clamp(-1.1 * sc, 1.1 * sc)
             if time_next < 0:
                 x = x0
@@ -367,7 +373,10 @@ class ImgLifter(nn.Module):
             eps = (x - x0 * a.sqrt()) / (1 - a + 1e-8).sqrt()
             noise = torch.randn(x.shape, device=dev, dtype=x.dtype, generator=generator)
             x = x0 * an.sqrt() + c * eps + sigma * noise
-        return (x / sc).reshape(B, K, J, 3)
+        preds = (x / sc).reshape(B, K, J, 3)
+        if return_hidden:
+            return preds, h_last.reshape(B, K, J, -1)
+        return preds
 
 
 def aggregate(all_preds, xy, log_b, mode='mean', jpma_max_b=3.0):

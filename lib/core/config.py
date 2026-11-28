@@ -375,6 +375,29 @@ cfg.MODEL.v11_pose_tok_drop = 0.0
 cfg.MODEL.v11_consist_w = 0.0
 cfg.MODEL.v11_learn_gate = False
 cfg.MODEL.v11_ref_heatmap = False
+# --- FuseKin v12 (2026-11-29, nguoi dung duyet, lib/models/fusekin_v12.py): CM-PSHT 100% Thuan Mang No-ron ---
+#   Cross-Modal Part-Surface Hypergraph Transformer (KHONG IK, KHONG VPoser, KHONG nhanh xuong trung gian ctx_3d):
+#     - v12_use_lifter_lat : Cau noi phan bo an Diffusion (h_diff 512 chieu + DeepSets tren K gia thuyet).
+#     - v12_use_dense_surf : Lay mau F16 tai du 65 diem (17 khop + 48 dinh be mat Mesh) dieu bien exp(-log_b).
+#     - v12_hyper_fusion   : Sieu do thi Bo phan-Be mat M sieu canh (10 Soft-Anatomical + 6 Global) + Gated Fusion.
+#     - v12_self_check     : Phan hoi tu kiem chung vong kin (sai lech 3D & chieu 2D cua Mesh tang l -> tang l+1).
+#     - v12_rotmat_loss    : Tinh smpl_pose trong AWL bang L1 tren Ma tran xoay 3x3 (thay L1 axis-angle).
+#   Tat ca key mac dinh TAT de giu nguyen 100% hanh vi cua cac phien ban truoc.
+cfg.MODEL.v12_e2e = False
+cfg.MODEL.v12_dim = 512
+cfg.MODEL.v12_heads = 8
+cfg.MODEL.v12_mlp_ratio = 2.0
+cfg.MODEL.v12_dropout = 0.1
+cfg.MODEL.v12_enc_layers = 3
+cfg.MODEL.v12_dec_layers = 4
+cfg.MODEL.v12_num_hyperedges = 16
+cfg.MODEL.v12_hyper_fusion = False
+cfg.MODEL.v12_use_lifter_lat = False
+cfg.MODEL.v12_use_dense_surf = False
+cfg.MODEL.v12_self_check = False
+cfg.MODEL.v12_drop3d_prob = 0.1
+cfg.MODEL.v12_test_drop3d = False
+cfg.MODEL.v12_rotmat_loss = False
 cfg.MODEL.imglift_K = 5                    # so gia thuyet, gop trung binh
 cfg.MODEL.imglift_S = 2                    # so buoc DDIM
 # True: 2D cho Student (heatmap [A], PE, [B], feedback [D]) = 17 khop 2D cua Refiner (mask = 1 moi khop) thay 2D detector
