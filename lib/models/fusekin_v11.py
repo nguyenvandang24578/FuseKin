@@ -729,7 +729,8 @@ class V11Net(nn.Module):
         if bb_src:
             self.backbone.load_pretrained(
                 bb_src, spin_checkpoint=cfg.MODEL.get('spin_checkpoint',
-                                                      'data_final/base_data/spin_model_checkpoint.pth.tar'))
+                                                      'data_final/base_data/spin_model_checkpoint.pth.tar'),
+                pose2d_checkpoint=cfg.MODEL.get('pose2d_checkpoint', ''))   # SimpleBaseline (2026-11-30)
         else:
             print('[CANH BAO] V11: backbone KHONG nap pretrain -> dac trung anh ngau nhien.')
 

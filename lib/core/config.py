@@ -219,10 +219,14 @@ cfg.DATASET.camera_3d_size = cfg.camera_3d_size
 cfg.MODEL = edict()
 cfg.MODEL.name = 'teacher'             # 'teacher' (anh + GT 3D) | 'student' (anh + 2D -> DiffLifter)
 cfg.MODEL.resnet_type = 50
-# Trong so pretrain cho ResNetBackbone: 'spin' (ResNet-50 cua SPIN/HMR) | 'imagenet' (torchvision) | '' (ngau nhien)
+# Trong so pretrain cho ResNetBackbone: 'spin' (ResNet-50 cua SPIN/HMR) | 'imagenet' (torchvision)
+#   | 'simplebaseline' (ResNet-50 2D pose COCO, Xiao et al. 2018, file o MODEL.pose2d_checkpoint) | '' (ngau nhien)
 # Bat cai nay thi backbone cung tu chuan hoa anh kieu ImageNet (mean/std) truoc khi trich dac trung.
 cfg.MODEL.backbone_pretrained = ''
 cfg.MODEL.spin_checkpoint = 'data_final/base_data/spin_model_checkpoint.pth.tar'
+# (2026-11-30) checkpoint SimpleBaseline cho backbone_pretrained='simplebaseline' (chi V11Net / V12Net doc);
+# rong = tat. Vd 'experiment/pretrained/pose_resnet_50_256x192.pth.tar'
+cfg.MODEL.pose2d_checkpoint = ''
 cfg.MODEL.hpe_dim = 256                # chieu token fusion (embed_dim)
 cfg.MODEL.TEACHER = './experiment/teacher/checkpoint'   # checkpoint Teacher (Student KD / khoi tao)
 

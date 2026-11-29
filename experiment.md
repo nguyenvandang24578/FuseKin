@@ -958,4 +958,30 @@ So v3 KD Halpe: 3DPW +4.0, OC +10.6, PC −1.7, Crowd −12.4. Chưa vượt DPM
 - File sửa / tạo (backup `_to_delete/bak_v11_nkin_20261127/`): sửa `lib/core/config.py` (5 key mặc định tắt), `lib/models/fusekin_v11.py`, `lib/core/base.py`; tạo mới 2 YAML:
   - `config/train_v11_res6d_clean5_64k.yml`: đối chứng tách riêng khối `(1)` (`PerJointNeuralSMPLHead + pose_tok_drop + consist_w`).
   - `config/train_v11_nkin_clean5_fit5_64k.yml`: bật đầy đủ `(1) + (2) + (3) + fit_err_thr: 5.0`.
-- Trạng thái: đã code, chờ người dùng chạy trên GPU.
+- **Log train `v11_nkin_clean5_fit5_64k` Ep16–19** (người dùng gửi 2026-11-27 23:30; 1 GPU ~26.5 phút/ep; CHƯA phải `last` ep20, chưa có 4 tập):
+  - Eval `3dpw` (35,515 mẫu, 14 khớp): Ep16 `80.44 / 52.70 / 97.38` → Ep17 `80.49 / 52.38 / 97.38` → Ep18 `80.63 / 52.60 / 97.63` → **Ep19 `80.25 / 52.37 / 97.16`** (so với `v11_clean5_64k` `last` ep20 `79.70 / 52.31 / 97.42`: `MPVPE −0.26`, `PA +0.06`, `MPJPE +0.55` — trong biên độ dao động giữa epoch).
+  - Log train Ep19: `Loss 2.8919 | ctx 3D 0.0188 | lift 53.7 mm | rp2d 14.3->7.7 px | JRE loss 0.1862, corr3d 0.750, r3d/r2d/w3d 0.67/0.26/0.60 | cons(Mesh-ctx) 45.55 mm (loss 0.0109) | res6d_reg 0.0528 | AWL: proj 0.443, mesh 3.152, smpl_joint_cam 3.619, smpl_pose 2.238, smpl_shape 1.412`.
+  - Nhận xét sơ bộ (chờ `last` ep20 & test 4 tập): trên `3dpw`, mở khóa phần dư 6D + `consist_w=1.0` chưa phá được tường `~80 mm / PA 52.3` (giả thuyết trước trên `3dpw` bị bác); `cons_loss` (`SmoothL1 beta=0.05`, `0.0109`) yếu hơn ~20 lần tổng trọng số `AWL` (`~9.0 × L1`, trong đó `smpl_pose = 2.24`), cộng với trần đầu vào `LIFT = 78.26` và nhánh ảnh `ResNet-50` `64k/ep` (`83.02`). Chờ kết quả `last` trên cả 4 tập (`3dpw, oc, pc, crowd`).
+
+## 65. FuseKin v11 + lifter `3dpw_cleanall_128k` (`train_v11_cleanall_64k.yml`, 2026-11-28, người dùng duyệt; YAML xong, chưa chạy)
+- = `train_v11_clean5_64k.yml`, chỉ đổi `imglift_checkpoint` → `experiment/img_lifter_v2_3dpw_cleanall_128k/checkpoint/last.pth.tar` (§64). Student vẫn 4 bộ, 64k/ep, 20 epoch. Không sửa code (v11 đã sửa lỗi `dim=1` ngày 2026-11-25).
+- So 1 yếu tố với `v11_clean5_64k` (và `v11_no3dpw_64k`), báo `last`, có và không `--drop3d`. Có dùng 3DPW qua lifter → không so bảng chính.
+
+## 66. FuseKin v12 (CM-PSHT) — Cross-Modal Part-Surface Hypergraph Transformer, 100% Thuần Mạng Nơ-ron (2026-11-29, người dùng duyệt; đã code, chờ chạy)
+- **Chẩn đoán lại gốc rễ V11 / V11.2 (đính chính §65):** nút thắt nằm ở chính kiến trúc mô hình Mesh (không phải Lifter): (1) `_corrupt_hyp_limbs (0.3)` + `drop3d` làm hỏng/ẩn `lift` trên ~44% mẫu lúc train khiến `smpl_head` bị `AWL` ép phớt lờ `ctx_3d` (`cons(Mesh-ctx) = 45.55 mm`), còn lúc test phép trộn `w3d * lift + (1 - w3d) * j3d_vis0` pha ~40% tọa độ ảnh thô lớp 0 vào `lift`; (2) nút cổ chai `VPoser` (32 chiều) và đồ thị xương cứng 1D lệch hệ quy chiếu Local vs Camera; (3) lệch Positional Encoding 2D và lỗi nhảy bậc $2\pi$ của L1 trên `axis-angle`.
+- **Kiến trúc `FuseKin v12` (`lib/models/fusekin_v12.py`, `MODEL.v12_e2e: True`, `D = 512`):**
+  1. **Diffusion-Posterior Latent Bridging (`v12_use_lifter_lat`):** `ImgLifter.sample(..., return_hidden=True)` trả trực tiếp vector ẩn bước khử nhiễu cuối `h_diff (B, K, 17, 512)` cùng đám mây $K$ giả thuyết 3D (gộp DeepSets `[mean, max]` bất biến hoán vị) thành `17 Posterior Pose Tokens (B, 17, 512)`; bỏ hoàn toàn `_corrupt_hyp_limbs` và nhánh xương trung gian `ctx_3d` (`v12_drop3d_prob = 0.1` cấp mẫu để hỗ trợ `--drop3d`).
+  2. **Uncertainty-Calibrated Dense-Surface Tokens (`v12_use_dense_surf`):** dùng `SharedFourierPE2D` chung cho `64 Global F8 Tokens` và **`65 Dense-Surface F16 Tokens` (`17 khớp + 48 đỉnh bề mặt Mesh` từ `Refiner2D`)** điều biến theo $\exp(-\log b)$, tiêm heatmap `ref_xy` sạch vào `ResNet-50`.
+  3. **Cross-Modal Part-Surface Hypergraph (`v12_hyper_fusion`, $M = 16$ siêu cạnh = `10 Soft-Anatomical + 6 Global`):** học mềm qua Softmax (không nổ `BatchNorm`), gom đồng thời luồng Pose 3D & luồng Ảnh–Bề mặt (có Uncertainty Logit Bias), trộn qua cổng nơ-ron cấp siêu cạnh → `Hyperedge Self-Attention` → phân phối sang **`26 SMPL Queries` (`24 Pose + 1 Shape + 1 Cam`)** kèm đọc chi tiết vi mô.
+  4. **Closed-Loop Direct 6D trên $SO(3)$ + Loss Ma trận xoay (`v12_self_check`, `v12_rotmat_loss`):** bỏ `VPoser`, cập nhật trực tiếp 22 ma trận xoay $R_k^{(l)} = R_k^{(l-1)} \Delta R_k^{(l)}$ (0 lệnh `.detach()` chặn góc xoay), phản hồi sai lệch 3D & chiếu 2D của Mesh tầng $l$ sang tầng $l+1$ ở cả train và test; tối ưu **duy nhất 5 loss chuẩn SMPL Mesh qua `AWL`** (trong đó `smpl_pose` tính L1 trực tiếp trên ma trận xoay $3\times 3$).
+- **File tạo / sửa (backup `_to_delete/bak_v12_20261129/`):** mới `lib/models/fusekin_v12.py`, `config/train_v12_clean5_64k.yml`; sửa `lib/core/config.py` (15 key `MODEL.v12_*` mặc định tắt), `lib/models/img_lifter.py`, `lib/models/ARTS.py`, `lib/core/base.py`, `main/test_student_3dpw_sets.py`. Chưa chạy.
+
+## 67. Khởi tạo backbone SimpleBaseline cho FuseKin v11 — `v11_sb_clean5_64k` (Giai đoạn 0–1, 2026-11-30, người dùng duyệt; đã code, chưa chạy)
+- **Mục tiêu:** kiểm tra khởi tạo backbone có phải nút thắt của nhánh ảnh không (`--drop3d` 3DPW của `v11_clean5_64k` = 83.02, kém LIFT ~5 mm).
+- **Code** (backup `_to_delete/bak_sb_init_20261130/`):
+  - `lib/core/config.py`: key mới `MODEL.pose2d_checkpoint = ''` (mặc định tắt); `backbone_pretrained` nhận thêm `'simplebaseline'`.
+  - `lib/models/backbones/resnet.py::load_pretrained`: tham số `pose2d_checkpoint` + nhánh `simplebaseline` (đọc OrderedDict / `state_dict` / `model`, bỏ prefix `module.` / `backbone.`, lọc `BACKBONE_PREFIXES` → bỏ `deconv_layers` / `final_layer`, báo lỗi nếu thiếu tensor, bật chuẩn hóa ImageNet).
+  - `fusekin_v11.py`, `fusekin_v12.py`: truyền `pose2d_checkpoint`. Không đụng `ARTS.py`, v8–v10.
+- **YAML:** `config/train_v11_sb_clean5_64k.yml` = `train_v11_clean5_64k.yml`, chỉ đổi `backbone_pretrained: 'simplebaseline'` + `pose2d_checkpoint: 'experiment/pretrained/pose_resnet_50_256x192.pth.tar'`.
+- **Cổng quyết định:** `--drop3d` 3DPW (`last`) giảm ≥ 2 mm so với 83.02 → dùng SimpleBaseline cho mọi run sau; < 1 mm → khởi tạo không phải nút thắt, sang Giai đoạn 2 (ngân sách 64k → 128k).
+- **Ghi chú:** v12 `v12_clean5_64k` người dùng báo đã train xong, kết quả ngang v11 (2026-11-30, chưa gửi số chi tiết) → head không phải nút thắt.
