@@ -23,11 +23,12 @@ from utils.cam_bbox import cam_bbox_feat, view_rot
 from utils.dense2d import dense_vertex_ids, project_dense, project_points
 
 NO_PARAM_JOINTS = ('L_Ankle', 'R_Ankle', 'L_Toe', 'R_Toe', 'L_Wrist', 'R_Wrist', 'L_Hand', 'R_Hand')   # giong 3DPW
+N_SMPL30 = 30   # so khop SMPL cua utils/smpl.py (24 + mui, 2 mat, 2 tai, dinh dau) -- nhu JOTR
 
 
 def fusekin_train_sample(ds, img, img2bb_trans, rot, do_flip, bbox, img_shape, img_path,
                          xy, mask, mesh_cam, smpl_pose, smpl_shape, proj_cam, feat_cam, use_view_rot=False,
-                         xy_clean=None):
+                         xy_clean=None, is_3d=True, hand30=None, hand30_trunc=None):
     """
     ds        : dataset (can h36m_joint_regressor, smpl, joints_name)
     xy, mask  : 2D Halpe (17, 2) khung output_hm_shape (da lat + affine), conf (17, 1)
@@ -37,7 +38,12 @@ def fusekin_train_sample(ds, img, img2bb_trans, rot, do_flip, bbox, img_shape, i
     feat_cam  : camera tinh cam_bbox (camera that, hoac est_cam cho MSCOCO / CrowdPose)
     xy_clean  : (17, 2) GT 2D truoc PoseFix, khung output_hm_shape (Refiner 2D, cfg.DATASET.return_clean_2d);
                 None -> khong them key (bo key giu nguyen nhu cu)
+    is_3d     : (2026-12-01) False cho MSCOCO / CrowdPose (pseudo-GT); chi co hieu luc khi bat
+                cfg.TRAIN.sup3d_mocap_only hoac sup2d_hand_label -> meta is_3D = 0. Tat ca 2 key -> is_3D = 1 nhu cu.
+    hand30, hand30_trunc : (30, 2), (30, 1) nhan 2D cham tay doi ten sang SMPL-30, khung output_hm_shape
+                (cfg.TRAIN.sup2d_hand_label). None -> dien 0 (Human36M / MuCo) de gop batch.
     """
+    sup_on = bool(cfg.TRAIN.get('sup3d_mocap_only', False)) or bool(cfg.TRAIN.get('sup2d_hand_label', False))
     h36m = np.dot(ds.h36m_joint_regressor, mesh_cam).astype(np.float32)               # (17, 3) met
     root = h36m[0:1]                                                                   # Pelvis
 
@@ -85,7 +91,16 @@ def fusekin_train_sample(ds, img, img2bb_trans, rot, do_flip, bbox, img_shape, i
     meta = {'img_path': img_path, 'img2bb_trans': img2bb_trans.astype(np.float32),
             'orig_joint_valid': np.ones((17, 1), dtype=np.float32), 'orig_joint_trunc': trunc,
             'fit_param_valid': param_valid.reshape(-1), 'fit_joint_trunc': np.ones((17, 1), dtype=np.float32),
-            'is_valid_fit': 1.0, 'is_3D': 1.0}
+            'is_valid_fit': 1.0, 'is_3D': 0.0 if (sup_on and not is_3d) else 1.0}
+    if cfg.TRAIN.get('sup2d_hand_label', False):
+        # [sup2d_hand_label] nhan tay SMPL-30; mau mocap (H36M / MuCo) dien 0, trunc 0 -> khong tinh loss
+        if hand30 is None:
+            if not is_3d:
+                raise ValueError('sup2d_hand_label: mau pseudo-GT (MSCOCO / CrowdPose) thieu nhan tay hand30')
+            hand30 = np.zeros((N_SMPL30, 2), dtype=np.float32)
+            hand30_trunc = np.zeros((N_SMPL30, 1), dtype=np.float32)
+        targets['hand30_img'] = np.asarray(hand30, dtype=np.float32).reshape(N_SMPL30, 2)
+        meta['hand30_trunc'] = np.asarray(hand30_trunc, dtype=np.float32).reshape(N_SMPL30, 1)
     if dense is not None:
         meta['dense_trunc'] = dense[1]
     return inputs, targets, meta

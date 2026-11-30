@@ -542,6 +542,14 @@ cfg.TRAIN.optimizer = 'adam'
 # Weight decay cho optimizer 'adamw' (va 'sgd'). Mac dinh 0 = nhu cu. JOTR / DPMesh: AdamW, weight_decay 0.01.
 cfg.TRAIN.weight_decay = 0.0
 cfg.TRAIN.wandb = False
+# (2026-12-01) Giao thuc giam sat kieu JOTR cho Student FuseKin (fusekin_unified, 2D gt_posefix); mac dinh TAT = nhu cu.
+#   sup3d_mocap_only : loss 3D (smpl_joint_cam, mesh, ctx_3d, j17_layers, JRE-r3D, privileged) CHI tren Human36M / MuCo;
+#                      MSCOCO / CrowdPose co meta is_3D = 0 (giong JOTR is_3D=False). smpl_pose / smpl_shape giu 4 bo.
+#   sup2d_hand_label : MSCOCO / CrowdPose: loss chieu 2D so 30 khop SMPL (utils/smpl.py, nhu JOTR) chieu tu mesh pred
+#                      voi NHAN 2D CHAM TAY doi ten sang SMPL-30 (giong JOTR body_joint_proj), thay cho 2D chieu tu
+#                      mesh NeuralAnnot. Human36M / MuCo giu loss chieu H36M-17 (nhan mocap).
+cfg.TRAIN.sup3d_mocap_only = False
+cfg.TRAIN.sup2d_hand_label = False
 
 """ DiffLifter (single-frame diffusion 2D->3D, main/finetune_difflifter.py) """
 cfg.DIFFLIFT = edict()

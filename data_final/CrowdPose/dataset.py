@@ -82,7 +82,7 @@ class CrowdPose(torch.utils.data.Dataset):
             self.datalist = filter_by_fit_err('CrowdPose', self.datalist)
         print("crowdpose data len: ", len(self.datalist))
 
-    def _jotr_posefix_input(self, data, do_flip, img_shape, img2bb_trans, return_clean=False):
+    def _jotr_posefix_input(self, data, do_flip, img_shape, img2bb_trans, return_clean=False, return_hand=False):
         """2D dau vao + mask GIONG HET nhanh train cua JOTR (dataloader/CrowdPose.py __getitem__): lat, affine,
         near_joints (dang COCO, score = 1, KHONG lat - giong JOTR), trunc tu GT, PoseFix tren 13 khop chung COCO,
         chuan hoa khung hm. Doi sang H36M-17 theo TEN (= JOTR SMPL-30 -> H36M-17). Tra ve xy (17, 2), mask (17, 1).
@@ -128,11 +128,17 @@ class CrowdPose(torch.utils.data.Dataset):
 
         xy = transform_joint_to_other_db(input_crowdpose_joint_img, self.crowdpose_joints_name, HUMAN36M_JOINTS)[:, :2]
         mask = transform_joint_to_other_db(crowdpose_joint_trunc, self.crowdpose_joints_name, HUMAN36M_JOINTS)
+        out = [xy.astype(np.float32), mask.astype(np.float32)]
         if return_clean:
             # GT 2D sach (khung hm), cung phep doi ten khop voi xy
             clean = transform_joint_to_other_db(crowdpose_joint_img, self.crowdpose_joints_name, HUMAN36M_JOINTS)[:, :2]
-            return xy.astype(np.float32), mask.astype(np.float32), clean.astype(np.float32)
-        return xy.astype(np.float32), mask.astype(np.float32)
+            out.append(clean.astype(np.float32))
+        if return_hand:
+            # [sup2d_hand_label] nhan tay (da lat, affine, khung hm, truoc PoseFix) doi ten sang SMPL-30 nhu JOTR
+            hand30 = transform_joint_to_other_db(crowdpose_joint_img, self.crowdpose_joints_name, self.joints_name)[:, :2]
+            hand30_trunc = transform_joint_to_other_db(crowdpose_joint_trunc, self.crowdpose_joints_name, self.joints_name)
+            out += [hand30.astype(np.float32), hand30_trunc.astype(np.float32)]
+        return tuple(out)
 
     def add_pelvis(self, joint_coord):
         lhip_idx = self.crowdpose_joints_name.index('L_Hip')
@@ -293,20 +299,28 @@ class CrowdPose(torch.utils.data.Dataset):
             xy_clean = None   # Refiner 2D: GT 2D truoc PoseFix (cfg.DATASET.return_clean_2d)
             if cfg.DATASET.get('return_clean_2d', False) and not (self.jotr_posefix):
                 raise ValueError('return_clean_2d chi ho tro nguon 2D gt_posefix')
+            hand30 = hand30_trunc = None   # [sup2d_hand_label] nhan tay SMPL-30
+            want_hand = bool(cfg.TRAIN.get('sup2d_hand_label', False))
             if self.jotr_posefix:
-                if cfg.DATASET.get('return_clean_2d', False):
-                    xy, mask, xy_clean = self._jotr_posefix_input(data, do_flip, img_shape, img2bb_trans,
-                                                                  return_clean=True)
-                else:
-                    xy, mask = self._jotr_posefix_input(data, do_flip, img_shape, img2bb_trans)   # GT + PoseFix (JOTR)
+                want_clean = bool(cfg.DATASET.get('return_clean_2d', False))
+                ret = list(self._jotr_posefix_input(data, do_flip, img_shape, img2bb_trans,
+                                                    return_clean=want_clean, return_hand=want_hand))   # GT + PoseFix (JOTR)
+                xy, mask = ret.pop(0), ret.pop(0)
+                if want_clean:
+                    xy_clean = ret.pop(0)
+                if want_hand:
+                    hand30, hand30_trunc = ret.pop(0), ret.pop(0)
             else:
+                if want_hand:
+                    raise ValueError('sup2d_hand_label chi ho tro nguon 2D gt_posefix')
                 xy, mask = halpe_to_crop(data['halpe_h36m'], do_flip, img_shape, img2bb_trans, self.halpe26_conf_thr)
                 mask = gt_mask_halpe(self, data, xy, mask, do_flip, img_shape, img2bb_trans)
             mesh, _, pose, shape = self.get_smpl_coord(na['smpl_param'], na['cam_param'], do_flip, img_shape)
             return fusekin_train_sample(self, img, img2bb_trans, rot, do_flip, bbox, img_shape, img_path,
                                         xy, mask, mesh, pose, shape, na['cam_param'], est_cam(img_shape),
                                         use_view_rot=True,
-                                        xy_clean=xy_clean)
+                                        xy_clean=xy_clean,
+                                        is_3d=False, hand30=hand30, hand30_trunc=hand30_trunc)   # pseudo-GT
 
         if self.data_split == 'train':
             # coco gt

@@ -244,6 +244,14 @@ def _smpl_hard_losses(trainer, model_output, targets, meta, gt_fit_joint_cam, fi
     pred_pose = torch.matmul(trainer.J_regressor[None, :, :], pred_mesh)
     pred_pose = pred_pose - pred_pose[:, 0:1, :]
     jvalid = fit_joint_trunc * is_valid_fit[:, None, None]
+    # [sup3d_mocap_only / sup2d_hand_label] (2026-12-01): is3d = 1 (H36M / MuCo), 0 (MSCOCO / CrowdPose)
+    sup3d = bool(cfg.TRAIN.get('sup3d_mocap_only', False))
+    sup2d_hand = bool(cfg.TRAIN.get('sup2d_hand_label', False))
+    is3d = meta['is_3D'].cuda().float().reshape(-1) if (sup3d or sup2d_hand) else None
+    mesh_valid = is_valid_fit[:, None, None]
+    if sup3d:
+        jvalid = jvalid * is3d[:, None, None]
+        mesh_valid = mesh_valid * is3d[:, None, None]
     coord = trainer.jotr_coord_loss(pred_pose, gt_fit_joint_cam, jvalid)              # (B, J, 3)
     log_sigma = _joint_log_sigma(trainer)
     if log_sigma is None:
@@ -280,12 +288,20 @@ def _smpl_hard_losses(trainer, model_output, targets, meta, gt_fit_joint_cam, fi
     smpl_shape_loss = trainer.jotr_param_loss(model_output['smpl_shape'], targets['shape_param'].cuda(),
                                               fit_shape_valid).mean()
     mesh_loss = trainer.coordLoss(_mesh_for_loss(trainer.J_regressor, pred_mesh, model_output['smpl_mesh_cam_render']),
-                                  targets['smpl_mesh_cam'].cuda(), is_valid_fit[:, None, None])
+                                  targets['smpl_mesh_cam'].cuda(), mesh_valid)
     # Loss chieu 2D: phep chieu phoi canh cua model (focal/princpt trong cfg.DATASET), toa do he heatmap
+    proj_valid = meta['orig_joint_trunc'].cuda()
+    if sup2d_hand:
+        proj_valid = proj_valid * is3d[:, None, None]          # H36M-17 (nhan mocap) chi con tren H36M / MuCo
     loss_body_joint_proj = trainer.jotr_coord_loss(
         _proj_for_loss(trainer.J_regressor, model_output),
         targets['orig_joint_img'].cuda()[:, :, :2],
-        meta['orig_joint_trunc'].cuda()).mean()
+        proj_valid).mean()
+    if sup2d_hand:
+        # MSCOCO / CrowdPose: 30 khop SMPL chieu tu mesh pred (he camera crop) vs nhan tay doi ten SMPL-30 (nhu JOTR)
+        proj30 = _h36m_proj_heatmap(trainer.J_smpl30, model_output['smpl_mesh_cam_render_det'])
+        loss_body_joint_proj = loss_body_joint_proj + trainer.jotr_coord_loss(
+            proj30, targets['hand30_img'].cuda().float(), meta['hand30_trunc'].cuda().float()).mean()
     loss_dict = {
         'smpl_joint_cam': loss_smpl_joint_cam,
         'smpl_pose': smpl_pose_loss,
@@ -527,6 +543,11 @@ def _init_common(trainer, args, load_dir):
     trainer.print_freq = cfg.TRAIN.print_freq
     # H36M-17 regressor (17, 6890): GT 3D / 2D va dataset.evaluate cung dung regressor nay
     trainer.J_regressor = torch.Tensor(trainer.main_dataset.joint_regressor_human36).cuda()
+    if cfg.TRAIN.get('sup2d_hand_label', False):
+        # [sup2d_hand_label] regressor 30 khop SMPL (30, 6890) giong JOTR (utils/smpl.py)
+        from utils.smpl import SMPL as _SMPL30
+        trainer.J_smpl30 = torch.Tensor(_SMPL30().joint_regressor).cuda()
+        print(f'===> sup2d_hand_label: J_smpl30 {tuple(trainer.J_smpl30.shape)}')
     trainer.jotr_coord_loss = JOTRCoordLoss()
     trainer.jotr_param_loss = JOTRParamLoss()
     trainer.coordLoss = CoordLoss(has_valid=True)
@@ -993,6 +1014,9 @@ class Student_Trainer:
             # ---------- mask khop hop le ----------
             valid_joint = fit_joint_trunc.squeeze(-1) if fit_joint_trunc.dim() == 3 else fit_joint_trunc
             valid_joint = valid_joint * is_valid_fit[:, None]
+            if cfg.TRAIN.get('sup3d_mocap_only', False):
+                # [sup3d_mocap_only] loss 3D (ctx_3d, j17_layers, JRE-r3D, privileged) chi tren H36M / MuCo
+                valid_joint = valid_joint * meta['is_3D'].cuda().float()[:, None]
             n_valid = valid_joint.sum(-1).clamp_min(1.0)       # (B,); mau khong co khop hop le -> loss = 0
 
             # loi joint dau vao Student (DiffLifter) so voi GT, mm
