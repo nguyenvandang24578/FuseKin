@@ -189,6 +189,10 @@ cfg.DATASET.jotr_strict = False
 #   Mac dinh 0.0 = TAT (hanh vi cu).
 cfg.DATASET.fit_err_thr = 0.0
 cfg.DATASET.fit_err_dir = 'experiment/_fit_err_stats'
+# [2026-12-01] Sua bug crowdpose_flip_pairs goc cua JOTR (((0,1),(1,2),(3,4),(5,6),(6,7),(8,9),(10,11)) bi chong chi so
+# 1 va 6 -> trao Hong <-> Co tay <-> Khuyu <-> Vai khi do_flip=True; xem tools/check_crowdpose_flip.py).
+# Mac dinh False = giu hanh vi cu cho cac YAML truoc. True = dung 6 cap chuan ((0,1),(2,3),(4,5),(6,7),(8,9),(10,11)).
+cfg.DATASET.fix_crowdpose_flip = False
 # Nhan xac suat 4 loai loi PoseFix (jitter, miss, inversion, swap) cua utils/posefix.synthesize_pose (mac dinh 1.0 = JOTR).
 # Vd 0.5: loi nhe hon cho lifter (lifter khong co anh de sua loi). Ap dung cho moi bo dung gt_posefix.
 cfg.DATASET.posefix_scale = 1.0
@@ -550,6 +554,14 @@ cfg.TRAIN.wandb = False
 #                      mesh NeuralAnnot. Human36M / MuCo giu loss chieu H36M-17 (nhan mocap).
 cfg.TRAIN.sup3d_mocap_only = False
 cfg.TRAIN.sup2d_hand_label = False
+#   sup2d_aux_hand   : (2026-12-01) khi bat cung sup2d_hand_label, loss phu v9_reproj va JRE-r2D tren mau is_3D = 0
+#                      (MSCOCO / CrowdPose) cung dung nhan 2D cham tay doi sang H36M-17 (hand17_img, hand17_trunc)
+#                      thay vi orig_joint_img chieu tu mesh NeuralAnnot. Mac dinh False = nhu cu.
+#   sup_norm_valid   : (2026-12-01) chuan hoa theo so khop hop le trong body_joint_proj (de COCO/CrowdPose SMPL-30
+#                      khong bi nhe hon H36M/MuCo H36M-17 do chia 30) va chia ctx_loss / j17_layers theo so mau
+#                      is_3D == 1 thay vi B khi bat sup3d_mocap_only. Mac dinh False = nhu cu.
+cfg.TRAIN.sup2d_aux_hand = False
+cfg.TRAIN.sup_norm_valid = False
 
 """ DiffLifter (single-frame diffusion 2D->3D, main/finetune_difflifter.py) """
 cfg.DIFFLIFT = edict()

@@ -293,15 +293,29 @@ def _smpl_hard_losses(trainer, model_output, targets, meta, gt_fit_joint_cam, fi
     proj_valid = meta['orig_joint_trunc'].cuda()
     if sup2d_hand:
         proj_valid = proj_valid * is3d[:, None, None]          # H36M-17 (nhan mocap) chi con tren H36M / MuCo
-    loss_body_joint_proj = trainer.jotr_coord_loss(
-        _proj_for_loss(trainer.J_regressor, model_output),
-        targets['orig_joint_img'].cuda()[:, :, :2],
-        proj_valid).mean()
-    if sup2d_hand:
-        # MSCOCO / CrowdPose: 30 khop SMPL chieu tu mesh pred (he camera crop) vs nhan tay doi ten SMPL-30 (nhu JOTR)
+    norm_valid = bool(cfg.TRAIN.get('sup_norm_valid', False))
+    if sup2d_hand and norm_valid:
+        # [sup_norm_valid] chia theo tong so toa do hop le (x, y) -> moi khop hop le tren COCO/CrowdPose (SMPL-30)
+        # co trong so ngang 1:1 voi moi khop hop le tren H36M/MuCo (H36M-17), khong bi chia 30 lam nhe di mot nua.
+        c17 = trainer.jotr_coord_loss(
+            _proj_for_loss(trainer.J_regressor, model_output),
+            targets['orig_joint_img'].cuda()[:, :, :2],
+            proj_valid)
         proj30 = _h36m_proj_heatmap(trainer.J_smpl30, model_output['smpl_mesh_cam_render_det'])
-        loss_body_joint_proj = loss_body_joint_proj + trainer.jotr_coord_loss(
-            proj30, targets['hand30_img'].cuda().float(), meta['hand30_trunc'].cuda().float()).mean()
+        h30_trunc = meta['hand30_trunc'].cuda().float()
+        c30 = trainer.jotr_coord_loss(proj30, targets['hand30_img'].cuda().float(), h30_trunc)
+        denom_proj = (proj_valid.float().sum() + h30_trunc.sum()).clamp_min(1.0) * 2.0
+        loss_body_joint_proj = (c17.sum() + c30.sum()) / denom_proj
+    else:
+        loss_body_joint_proj = trainer.jotr_coord_loss(
+            _proj_for_loss(trainer.J_regressor, model_output),
+            targets['orig_joint_img'].cuda()[:, :, :2],
+            proj_valid).mean()
+        if sup2d_hand:
+            # MSCOCO / CrowdPose: 30 khop SMPL chieu tu mesh pred (he camera crop) vs nhan tay doi ten SMPL-30 (nhu JOTR)
+            proj30 = _h36m_proj_heatmap(trainer.J_smpl30, model_output['smpl_mesh_cam_render_det'])
+            loss_body_joint_proj = loss_body_joint_proj + trainer.jotr_coord_loss(
+                proj30, targets['hand30_img'].cuda().float(), meta['hand30_trunc'].cuda().float()).mean()
     loss_dict = {
         'smpl_joint_cam': loss_smpl_joint_cam,
         'smpl_pose': smpl_pose_loss,
@@ -382,15 +396,19 @@ def _v10_jre_loss(model_output, gt_pose_input, valid_joint, targets, meta):
         v3 = valid_joint.float().reshape(e3.shape) * keep3
         t3 = torch.exp(-e3 / tau3)
 
-        g2 = targets['orig_joint_img'].cuda().float()[..., :2]
+        if bool(cfg.TRAIN.get('sup2d_aux_hand', False)) and ('hand17_img' in targets):
+            g2 = targets['hand17_img'].cuda().float()[..., :2]
+            v2 = meta['hand17_trunc'].cuda().float().reshape(e3.shape)
+        else:
+            g2 = targets['orig_joint_img'].cuda().float()[..., :2]
+            v2 = meta['orig_joint_trunc'].cuda().float().reshape(e3.shape)
+            if 'orig_joint_valid' in meta:
+                v2 = v2 * meta['orig_joint_valid'].cuda().float().reshape(e3.shape)
         g2 = torch.stack([g2[..., 0] / cfg.output_hm_shape[2] * 2 - 1,
                           g2[..., 1] / cfg.output_hm_shape[1] * 2 - 1], dim=-1)
         op_xy = model_output['v10_op_xy'].float()
         op_vis = (model_output['v10_op_vis'].float().reshape(e3.shape) > 0).float()
         e2 = torch.norm(op_xy - g2, dim=-1)
-        v2 = meta['orig_joint_trunc'].cuda().float().reshape(e2.shape)
-        if 'orig_joint_valid' in meta:
-            v2 = v2 * meta['orig_joint_valid'].cuda().float().reshape(e2.shape)
         t2 = torch.exp(-e2 / tau2) * op_vis
     l3 = F.smooth_l1_loss(pred[..., 0], t3, reduction='none', beta=0.05)
     l2 = F.smooth_l1_loss(pred[..., 1], t2, reduction='none', beta=0.05)
@@ -448,11 +466,15 @@ def _v9_reproj_loss(model_output, targets, meta):
     mask orig_joint_trunc x orig_joint_valid. Tra (loss, stats); stats: loi px (crop 256) cua xy Refiner va lop cuoi."""
     xy = model_output['v9_rp_xy'].float()
     with torch.no_grad():
-        g2 = targets['orig_joint_img'].cuda().float()[..., :2]
+        if bool(cfg.TRAIN.get('sup2d_aux_hand', False)) and ('hand17_img' in targets):
+            g2 = targets['hand17_img'].cuda().float()[..., :2]
+            v = meta['hand17_trunc'].cuda().float().reshape(g2.shape[:2])
+        else:
+            g2 = targets['orig_joint_img'].cuda().float()[..., :2]
+            v = meta['orig_joint_trunc'].cuda().float().reshape(g2.shape[:2])
+            if 'orig_joint_valid' in meta:
+                v = v * meta['orig_joint_valid'].cuda().float().reshape(g2.shape[:2])
         g2 = torch.stack([g2[..., 0] / cfg.output_hm_shape[2] * 2 - 1, g2[..., 1] / cfg.output_hm_shape[1] * 2 - 1], -1)
-        v = meta['orig_joint_trunc'].cuda().float().reshape(g2.shape[:2])
-        if 'orig_joint_valid' in meta:
-            v = v * meta['orig_joint_valid'].cuda().float().reshape(g2.shape[:2])
         nv = v.sum().clamp_min(1.0)
     err = F.smooth_l1_loss(xy, g2[:, None].expand_as(xy), reduction='none', beta=0.05).sum(-1)   # (B, L, 17)
     loss = (err * v[:, None]).sum() / (nv * xy.shape[1])
@@ -1014,10 +1036,14 @@ class Student_Trainer:
             # ---------- mask khop hop le ----------
             valid_joint = fit_joint_trunc.squeeze(-1) if fit_joint_trunc.dim() == 3 else fit_joint_trunc
             valid_joint = valid_joint * is_valid_fit[:, None]
-            if cfg.TRAIN.get('sup3d_mocap_only', False):
+            sup3d_only = bool(cfg.TRAIN.get('sup3d_mocap_only', False))
+            norm_valid = bool(cfg.TRAIN.get('sup_norm_valid', False))
+            if sup3d_only:
                 # [sup3d_mocap_only] loss 3D (ctx_3d, j17_layers, JRE-r3D, privileged) chi tren H36M / MuCo
                 valid_joint = valid_joint * meta['is_3D'].cuda().float()[:, None]
             n_valid = valid_joint.sum(-1).clamp_min(1.0)       # (B,); mau khong co khop hop le -> loss = 0
+            n_3d_samples = ((valid_joint.sum(-1) > 0).float().sum().clamp_min(1.0)
+                            if (sup3d_only and norm_valid) else float(input_image.shape[0]))
 
             # loi joint dau vao Student (DiffLifter) so voi GT, mm
             with torch.no_grad():
@@ -1049,13 +1075,13 @@ class Student_Trainer:
             # ---------- privileged reconstruction (Student -> GT 3D) ----------
             privileged_error = F.smooth_l1_loss(
                 model_output['privileged_3d'], gt_pose_input, reduction='none', beta=priv_beta).mean(-1)
-            privileged_loss = ((privileged_error * valid_joint).sum(-1) / n_valid).mean()
+            privileged_loss = ((privileged_error * valid_joint).sum(-1) / n_valid).sum() / n_3d_samples
             # v5: 3D giai ma tu ctx (sau HyperGCN) cung giam sat GT nhu privileged
             ctx_loss = privileged_loss.new_zeros(())
             if 'ctx_3d' in model_output:
                 ctx_error = F.smooth_l1_loss(
                     model_output['ctx_3d'], gt_pose_input, reduction='none', beta=priv_beta).mean(-1)
-                ctx_loss = ((ctx_error * valid_joint).sum(-1) / n_valid).mean()
+                ctx_loss = ((ctx_error * valid_joint).sum(-1) / n_valid).sum() / n_3d_samples
 
             # ---------- hard loss ----------
             loss_terms = _hard_losses(self, model_output, targets, meta, gt_fit_joint_cam, fit_joint_trunc,
@@ -1130,7 +1156,7 @@ class Student_Trainer:
                 for li, j17l in enumerate(j17_hist):
                     wl = gma10 ** (T10 - li)
                     e17 = F.smooth_l1_loss(j17l, gt_pose_input, reduction='none', beta=priv_beta).mean(-1)
-                    l17 = ((e17 * valid_joint).sum(-1) / n_valid).mean()
+                    l17 = ((e17 * valid_joint).sum(-1) / n_valid).sum() / n_3d_samples
                     j17_tot, j17_ws = j17_tot + wl * l17, j17_ws + wl
                 loss = loss + float(cfg.MODEL.get('v10_j17_all_w', 1.0)) * (j17_tot / j17_ws)
             # [V10 RR-FuseKin] giam sat JRE (r3D, r2D)

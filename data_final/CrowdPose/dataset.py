@@ -48,7 +48,12 @@ class CrowdPose(torch.utils.data.Dataset):
         self.crowdpose_jonit_num = 14+1  # manually added pelvis
         self.crowdpose_joints_name = ('L_Shoulder', 'R_Shoulder', 'L_Elbow', 'R_Elbow', 'L_Wrist', 'R_Wrist', 'L_Hip', 'R_Hip', 'L_Knee', 'R_Knee', 'L_Ankle', 'R_Ankle', 'Head_top', 'Neck', 'Pelvis')
         self.crowdpose_skeleton = ((0,2), (0,13),  (1,3), (1,13), (2,4), (3,5), (6,14), (7,14), (6,8), (7,9), (8,10), (9,11), (12,13), (13,14) )
-        self.crowdpose_flip_pairs = ((0, 1), (1, 2), (3, 4), (5, 6), (6, 7), (8, 9), (10, 11))
+        if bool(cfg.DATASET.get('fix_crowdpose_flip', False)):
+            # [fix_crowdpose_flip] 6 cap trai-phai chuan (sua bug chong chi so 1 va 6 cua JOTR goc)
+            self.crowdpose_flip_pairs = ((0, 1), (2, 3), (4, 5), (6, 7), (8, 9), (10, 11))
+            print('[CrowdPose] fix_crowdpose_flip=True -> dung 6 cap flip chuan ((0,1),(2,3),(4,5),(6,7),(8,9),(10,11))')
+        else:
+            self.crowdpose_flip_pairs = ((0, 1), (1, 2), (3, 4), (5, 6), (6, 7), (8, 9), (10, 11))
         self.crowdpose_coco_common_jidx = (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 14)  # for posefix, exclude pelvis
 
         # smpl skeleton
@@ -82,7 +87,8 @@ class CrowdPose(torch.utils.data.Dataset):
             self.datalist = filter_by_fit_err('CrowdPose', self.datalist)
         print("crowdpose data len: ", len(self.datalist))
 
-    def _jotr_posefix_input(self, data, do_flip, img_shape, img2bb_trans, return_clean=False, return_hand=False):
+    def _jotr_posefix_input(self, data, do_flip, img_shape, img2bb_trans, return_clean=False, return_hand=False,
+                            return_hand17=False):
         """2D dau vao + mask GIONG HET nhanh train cua JOTR (dataloader/CrowdPose.py __getitem__): lat, affine,
         near_joints (dang COCO, score = 1, KHONG lat - giong JOTR), trunc tu GT, PoseFix tren 13 khop chung COCO,
         chuan hoa khung hm. Doi sang H36M-17 theo TEN (= JOTR SMPL-30 -> H36M-17). Tra ve xy (17, 2), mask (17, 1).
@@ -138,6 +144,10 @@ class CrowdPose(torch.utils.data.Dataset):
             hand30 = transform_joint_to_other_db(crowdpose_joint_img, self.crowdpose_joints_name, self.joints_name)[:, :2]
             hand30_trunc = transform_joint_to_other_db(crowdpose_joint_trunc, self.crowdpose_joints_name, self.joints_name)
             out += [hand30.astype(np.float32), hand30_trunc.astype(np.float32)]
+        if return_hand17:
+            # [sup2d_aux_hand] nhan tay (truoc PoseFix) doi ten sang H36M-17 cho v9_reproj / JRE-r2D
+            hand17 = transform_joint_to_other_db(crowdpose_joint_img, self.crowdpose_joints_name, HUMAN36M_JOINTS)[:, :2]
+            out += [hand17.astype(np.float32), mask.astype(np.float32).copy()]
         return tuple(out)
 
     def add_pelvis(self, joint_coord):
@@ -300,16 +310,21 @@ class CrowdPose(torch.utils.data.Dataset):
             if cfg.DATASET.get('return_clean_2d', False) and not (self.jotr_posefix):
                 raise ValueError('return_clean_2d chi ho tro nguon 2D gt_posefix')
             hand30 = hand30_trunc = None   # [sup2d_hand_label] nhan tay SMPL-30
+            hand17 = hand17_trunc = None   # [sup2d_aux_hand] nhan tay H36M-17
             want_hand = bool(cfg.TRAIN.get('sup2d_hand_label', False))
+            want_hand17 = want_hand and bool(cfg.TRAIN.get('sup2d_aux_hand', False))
             if self.jotr_posefix:
                 want_clean = bool(cfg.DATASET.get('return_clean_2d', False))
                 ret = list(self._jotr_posefix_input(data, do_flip, img_shape, img2bb_trans,
-                                                    return_clean=want_clean, return_hand=want_hand))   # GT + PoseFix (JOTR)
+                                                    return_clean=want_clean, return_hand=want_hand,
+                                                    return_hand17=want_hand17))   # GT + PoseFix (JOTR)
                 xy, mask = ret.pop(0), ret.pop(0)
                 if want_clean:
                     xy_clean = ret.pop(0)
                 if want_hand:
                     hand30, hand30_trunc = ret.pop(0), ret.pop(0)
+                if want_hand17:
+                    hand17, hand17_trunc = ret.pop(0), ret.pop(0)
             else:
                 if want_hand:
                     raise ValueError('sup2d_hand_label chi ho tro nguon 2D gt_posefix')
@@ -320,7 +335,8 @@ class CrowdPose(torch.utils.data.Dataset):
                                         xy, mask, mesh, pose, shape, na['cam_param'], est_cam(img_shape),
                                         use_view_rot=True,
                                         xy_clean=xy_clean,
-                                        is_3d=False, hand30=hand30, hand30_trunc=hand30_trunc)   # pseudo-GT
+                                        is_3d=False, hand30=hand30, hand30_trunc=hand30_trunc,
+                                        hand17=hand17, hand17_trunc=hand17_trunc)   # pseudo-GT
 
         if self.data_split == 'train':
             # coco gt

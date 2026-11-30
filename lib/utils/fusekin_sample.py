@@ -28,7 +28,8 @@ N_SMPL30 = 30   # so khop SMPL cua utils/smpl.py (24 + mui, 2 mat, 2 tai, dinh d
 
 def fusekin_train_sample(ds, img, img2bb_trans, rot, do_flip, bbox, img_shape, img_path,
                          xy, mask, mesh_cam, smpl_pose, smpl_shape, proj_cam, feat_cam, use_view_rot=False,
-                         xy_clean=None, is_3d=True, hand30=None, hand30_trunc=None):
+                         xy_clean=None, is_3d=True, hand30=None, hand30_trunc=None,
+                         hand17=None, hand17_trunc=None):
     """
     ds        : dataset (can h36m_joint_regressor, smpl, joints_name)
     xy, mask  : 2D Halpe (17, 2) khung output_hm_shape (da lat + affine), conf (17, 1)
@@ -101,6 +102,17 @@ def fusekin_train_sample(ds, img, img2bb_trans, rot, do_flip, bbox, img_shape, i
             hand30_trunc = np.zeros((N_SMPL30, 1), dtype=np.float32)
         targets['hand30_img'] = np.asarray(hand30, dtype=np.float32).reshape(N_SMPL30, 2)
         meta['hand30_trunc'] = np.asarray(hand30_trunc, dtype=np.float32).reshape(N_SMPL30, 1)
+        if cfg.TRAIN.get('sup2d_aux_hand', False):
+            # [sup2d_aux_hand] nhan 2D sach H36M-17 cho v9_reproj / JRE-r2D:
+            #   - MSCOCO / CrowdPose (not is_3d): nhan cham tay doi sang H36M-17
+            #   - Human36M / MuCo (is_3d): dung luon j2d / trunc (nhan mocap)
+            if hand17 is None:
+                if not is_3d:
+                    raise ValueError('sup2d_aux_hand: mau pseudo-GT (MSCOCO / CrowdPose) thieu nhan tay hand17')
+                hand17 = j2d[:, :2]
+                hand17_trunc = trunc
+            targets['hand17_img'] = np.asarray(hand17, dtype=np.float32).reshape(17, 2)
+            meta['hand17_trunc'] = np.asarray(hand17_trunc, dtype=np.float32).reshape(17, 1)
     if dense is not None:
         meta['dense_trunc'] = dense[1]
     return inputs, targets, meta
