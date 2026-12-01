@@ -485,6 +485,31 @@ def _v9_reproj_loss(model_output, targets, meta):
     return loss, {'v9_rp': float(loss), 'v9_rp_px_ref': float(px_ref), 'v9_rp_px': float(px_last)}
 
 
+def _v11_ctx_reproj_loss(model_output, targets, meta):
+    """[G1, v11_ctx_reproj_w] (2026-12-02) Loss chieu 2D truc tiep cho khung xuong ctx (v11_ctx_proj (B, 17, 2), khung
+    output_hm): H36M / MuCo so 2D mocap (orig_joint_img); MSCOCO / CrowdPose so nhan tay hand17 (khi sup2d_aux_hand).
+    SmoothL1 (beta 0.05) tren toa do [-1, 1], trung binh theo khop hop le. Tra (loss, loi px crop 256)."""
+    pred = model_output['v11_ctx_proj'].float()
+    with torch.no_grad():
+        if bool(cfg.TRAIN.get('sup2d_aux_hand', False)) and ('hand17_img' in targets):
+            g2 = targets['hand17_img'].cuda().float()[..., :2]
+            v = meta['hand17_trunc'].cuda().float().reshape(g2.shape[:2])
+        else:
+            g2 = targets['orig_joint_img'].cuda().float()[..., :2]
+            v = meta['orig_joint_trunc'].cuda().float().reshape(g2.shape[:2])
+            if 'orig_joint_valid' in meta:
+                v = v * meta['orig_joint_valid'].cuda().float().reshape(g2.shape[:2])
+        nv = v.sum().clamp_min(1.0)
+    W, H = float(cfg.output_hm_shape[2]), float(cfg.output_hm_shape[1])
+    pn = torch.stack([pred[..., 0] / W * 2 - 1, pred[..., 1] / H * 2 - 1], -1)
+    gn = torch.stack([g2[..., 0] / W * 2 - 1, g2[..., 1] / H * 2 - 1], -1)
+    err = F.smooth_l1_loss(pn, gn, reduction='none', beta=0.05).sum(-1)              # (B, 17)
+    loss = (err * v).sum() / nv
+    with torch.no_grad():
+        px = (torch.norm(pn - gn, dim=-1) * v).sum() / nv * (cfg.input_img_shape[1] / 2.0)
+    return loss, float(px)
+
+
 def _depth_loss(model_output, gt_rootrel, valid_joint):
     """[C] CE mem cho phan bo do sau tung khop: muc tieu Gauss quanh do sau GT (sigma = 1 bin). Tra (loss, mm)."""
     logits = model_output['depth_logits'].float()                                   # (B, J, bins)
@@ -1197,6 +1222,18 @@ class Student_Trainer:
                     res_reg = (res_reg + sum(hist_r)) / (1.0 + len(hist_r))
                 loss = loss + 0.02 * res_reg
                 v11_stats['v11_res_reg'] = float(res_reg.item())
+            if 'v11_ik_dbeta' in model_output:
+                # [v11_ik_head] rang buoc |dbeta|^2 (trong so v7_dbeta_w, nhu v7)
+                db_reg = (model_output['v11_ik_dbeta'].float() ** 2).mean()
+                loss = loss + float(cfg.MODEL.v7_dbeta_w) * db_reg
+                v11_stats['v11_ik_dbeta'] = float(db_reg.item())
+            cr_w = float(cfg.MODEL.get('v11_ctx_reproj_w', 0.0))
+            if cr_w > 0.0 and 'v11_ctx_proj' in model_output:
+                # [G1] loss chieu 2D truc tiep cho khung xuong ctx (bu gradient IK chan)
+                cr_loss, cr_px = _v11_ctx_reproj_loss(model_output, targets, meta)
+                loss = loss + cr_w * cr_loss
+                v11_stats['v11_ctx_rp'] = float(cr_loss.item())
+                v11_stats['v11_ctx_rp_px'] = cr_px
 
             # Do gradient tai tham so fusion (KD relation): feature gather cua DataParallel la cac nhanh rieng,
             # khong dung grad theo feature joint gather de tranh log nham bang 0.

@@ -10,6 +10,8 @@ lib/models/fusekin_v11.py -- FuseKin v11 / v11.2 (2026-11-25, nang cap thuan no-
     6) KinematicVPoserHead    : Dau ra VPoser goc cua V11 (giu tuong thich 100% checkpoint cu).
     7) PerJointNeuralSMPLHead : Dau ra phan cap VPoser tho + Phan du xoay 6D tung khop tren Sieu do thi SMPL-24.
 """
+import os
+
 import numpy as np
 import torch
 import torch.nn as nn
@@ -21,7 +23,7 @@ from models.backbones.resnet import ResNetBackbone
 from models.fusekin_v8 import EncLayer, DecLayer, CascadeHead, V8Head, rot6d_to_rotmat, sine_pos_2d
 from models.fusekin_v10 import (
     V10Head, VPoserDecoder, AdaptiveHyperGCNLayer, inverse_sigmoid,
-    _corrupt_hyp_limbs, _wp_reproj_residual, SMPL_MEAN_PARAMS, N_SMPL_TOK, N_JOINT, VPOSER_DIM,
+    _corrupt_hyp_limbs, _wp_reproj_residual, SMPL_MEAN_PARAMS, N_SMPL_TOK, N_JOINT, VPOSER_DIM, view_rot_torch,
 )
 from models.hybrik_smpl import rotmat_to_aa_safe
 from models.hypergraph_smpl import HGraphBlockSMPL24
@@ -560,6 +562,89 @@ class PerJointNeuralSMPLHead(nn.Module):
         return out
 
 
+# [v11_ik_head] 7 khop dau chuoi: goc = goc IK x phan du 6D doan truc tiep tu token anh
+IK_TERM_SMPL = [7, 8, 10, 11, 15, 20, 21]      # L_Ankle, R_Ankle, L_Foot, R_Foot, Head, L_Wrist, R_Wrist (SMPL-24)
+IK_TERM_TOK = [6, 3, 6, 3, 9, 13, 16]          # token H36M-17 tuong ung (Nose cho Head: huong mat)
+IK_TERM_BODY = [4, 3, 4, 3, 0, 2, 1]           # chuoi chi (V7_BODY: than, tay P, tay T, chan P, chan T) chua khop do
+ID6 = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)           # 6D cua ma tran don vi (quy uoc rot6d_to_rotmat: view(3, 2))
+
+
+class KinematicIKHead(nn.Module):
+    """[v11_ik_head] (2026-12-02) Dau ra SMPL bang IK HybrIK lai tu khung xuong j3d tang cuoi:
+      - J29 = M x j3d (khong delta dau chi); beta = beta_xuong(j3d, Gauss-Newton, no-grad) + dbeta (token shape);
+      - twist khop 1..23 = 0 + Linear(token cha, token con) (cong don qua tang) + bias rieng tung khop;
+      - 7 khop dau chuoi: R = R_IK @ R_res(6D), R_res doan tu [token khop, token chuoi chi, token pose] (khoi tao I);
+      - camera: CascadeHead nhu head VPoser.
+    Moi head khoi tao ~0 -> luc dau mesh = IK(M x j3d, beta_xuong, twist 0). IK detach khung xuong (HybrIK):
+    loss mesh chi day twist / dbeta / goc dau chuoi / camera; ctx hoc qua loss 3D (mocap) + G1 (v11_ctx_reproj_w)."""
+
+    def __init__(self, dim, n_dec, smpl_layer):
+        super().__init__()
+        from models.hybrik_smpl import HybrIKSMPL
+        reg_path = os.path.join(cfg.DATASET.jotr_data_root, 'Human36M', 'J_regressor_h36m_correct.npy')
+        self.hybrik = HybrIKSMPL(smpl_layer, np.load(reg_path))
+        Mmap = np.load(cfg.MODEL.v6_m_path).astype(np.float32)
+        assert Mmap.shape == (29, 17), f'v6_m_path phai la ma tran (29, 17), nhan {Mmap.shape}'
+        self.register_buffer('ik_M', torch.from_numpy(Mmap))
+        self.register_buffer('bone_pairs', torch.tensor(SMPL_BONE_PAIRS_H36M, dtype=torch.long)[1:],
+                             persistent=False)                                        # (23, 2): khop SMPL 1..23
+        n_term = len(IK_TERM_SMPL)
+        # phan du 6D cho 7 khop dau chuoi: moi tang, moi khop 1 head rieng (khoi tao 0 -> R_res = I)
+        self.term_w = nn.Parameter(torch.zeros(n_dec, n_term, 3 * dim, 6))
+        self.term_b = nn.Parameter(torch.zeros(n_dec, n_term, 6))
+        self.tw = nn.ModuleList([nn.Linear(2 * dim, 2) for _ in range(n_dec)])     # twist (cos, sin) += f(cha, con)
+        for m in self.tw:
+            nn.init.zeros_(m.weight)
+            nn.init.zeros_(m.bias)
+        self.tw_bias = nn.Parameter(torch.zeros(23, 2))                              # bias rieng tung khop
+        self.dbeta_head = CascadeHead(dim, 10, n_dec)                                # dbeta (khoi tao ~0)
+        self.cam_head = CascadeHead(dim, 3, n_dec)
+        self.vposer = None
+
+    @staticmethod
+    def init_state():
+        return (None, None, None, None, None)
+
+    def step(self, layer_idx, smpl_tok, joint_tok, body_tok, j3d, cam_r, cam_c, prev_params,
+             keep3d=None, is_train=True):
+        _, d6, tw, dbeta, cam = prev_params
+        pose_tok, shape_tok, cam_tok = smpl_tok[:, 0], smpl_tok[:, 1], smpl_tok[:, 2]
+        n_term = len(IK_TERM_SMPL)
+        # phan du 6D 7 khop dau chuoi tu [token khop, token chuoi chi, token pose]
+        t_in = torch.cat([joint_tok[:, IK_TERM_TOK], body_tok[:, IK_TERM_BODY],
+                          pose_tok[:, None].expand(-1, n_term, -1)], dim=-1).float()  # (B, 7, 3D)
+        d6_i = torch.einsum('bpd,pdk->bpk', t_in, self.term_w[layer_idx].float()) + self.term_b[layer_idx].float()
+        d6 = d6_i if d6 is None else d6 + d6_i
+        # twist khop 1..23 tu cap token (cha, con) theo SMPL_BONE_PAIRS_H36M
+        tw_in = torch.cat([joint_tok[:, self.bone_pairs[:, 0]], joint_tok[:, self.bone_pairs[:, 1]]], dim=-1)
+        tw_i = self.tw[layer_idx](tw_in).float()                                    # (B, 23, 2)
+        tw = tw_i if tw is None else tw + tw_i
+        dbeta = self.dbeta_head(layer_idx, shape_tok + body_tok.mean(dim=1), dbeta)
+        cam = self.cam_head(layer_idx, cam_tok + cam_c, cam)
+        return j3d, d6, tw, dbeta, cam
+
+    def decode(self, owner, params, is_train, cam_bbox=None):
+        j3d, d6, tw, dbeta, cam_raw = params
+        B = j3d.shape[0]
+        pose17 = (j3d - j3d[:, 0:1]).float()                                         # goc Pelvis H36M (met)
+        j29 = torch.einsum('jk,bkc->bjc', self.ik_M, pose17)                          # (B, 29, 3)
+        with torch.no_grad():                                                         # beta tu do dai xuong (hinh hoc)
+            beta0 = self.hybrik.beta_from_bones(pose17.detach(), int(cfg.MODEL.v7_bone_gn_iters),
+                                                float(cfg.MODEL.v7_bone_beta_reg))
+        beta = (beta0 + dbeta.float()).clamp(-5.0, 5.0)
+        phis = self.hybrik.default_phis(B, j29.device, torch.float32) + tw.float() + self.tw_bias.float()
+        rot = self.hybrik.ik(j29, beta, phis).clone()                                # (B, 24, 3, 3) goc local
+        id6 = torch.tensor(ID6, device=d6.device, dtype=torch.float32)
+        R_res = rot6d_to_rotmat((d6.float() + id6).reshape(-1, 6)).reshape(B, len(IK_TERM_SMPL), 3, 3)
+        rot[:, IK_TERM_SMPL] = torch.matmul(rot[:, IK_TERM_SMPL], R_res)             # goc dau chuoi tu anh
+        aa = rotmat_to_aa_safe(rot.reshape(-1, 3, 3)).reshape(B, 24, 3)
+        out = owner.smpl_from_aa_v10(aa, beta, cam_raw, is_train, cam_bbox)
+        out['root_pose_6d'] = rot[:, 0, :, :2].reshape(B, 6)
+        out['v11_ik_dbeta'] = dbeta                                                   # rang buoc |dbeta|^2
+        out['v11_ik_beta0'] = beta0
+        return out
+
+
 class V11Head(nn.Module):
     """Mang chinh FuseKin v11: gom 4 khoi tuan tu ro rang, KHONG khoi Voxel 3D, KHONG IK."""
     get_camera_trans = V8Head.get_camera_trans
@@ -570,9 +655,12 @@ class V11Head(nn.Module):
     def __init__(self, dim=256, n_enc=3, n_dec=4, img_ch=2048, f16_ch=1024, vposer_ckpt='',
                  use_cam_bbox=True, proj_grad=True, use_bi_attn=True,
                  drop3d_sample=0.2, drop3d_joint=0.1, rr_corrupt_prob=0.3,
-                 use_res6d_head=False, pose_tok_drop=0.0, use_learn_gate=False):
+                 use_res6d_head=False, pose_tok_drop=0.0, use_learn_gate=False,
+                 use_ik_head=False, ctx_reproj=False):
         super().__init__()
         self.dim = int(dim)
+        self.use_ik_head = bool(use_ik_head)                                        # [v11_ik_head]
+        self.ctx_reproj = bool(ctx_reproj)                                          # [v11_ctx_reproj_w > 0] G1
         self.n_dec = int(n_dec)
         self.use_cam_bbox = bool(use_cam_bbox)
         self.proj_grad = bool(proj_grad)
@@ -603,14 +691,17 @@ class V11Head(nn.Module):
             for i in range(self.n_dec)
         ])
 
-        # 4. Dau ra SMPL thuan no-ron tu khung xuong 3D
-        if self.use_res6d_head:
+        # 4. Dau ra SMPL thuan no-ron tu khung xuong 3D ([v11_ik_head]: IK lai, tao sau khi co lop SMPL)
+        if self.use_ik_head:
+            pass
+        elif self.use_res6d_head:
             self.smpl_head = PerJointNeuralSMPLHead(
                 dim, self.n_dec, vposer_ckpt=vposer_ckpt, pose_tok_drop=pose_tok_drop
             )
         else:
             self.smpl_head = KinematicVPoserHead(dim, self.n_dec, vposer_ckpt=vposer_ckpt)
-        self.vposer = self.smpl_head.vposer
+        if not self.use_ik_head:
+            self.vposer = self.smpl_head.vposer
 
         for m in list(self.img_enc) + [b.joint_from_img for b in self.fusion_blocks]:
             for p in m.parameters():
@@ -621,6 +712,33 @@ class V11Head(nn.Module):
         self.human_model = SMPLModel()
         self.human_model_layer = self.human_model.layer['neutral']
         self.register_buffer('joint_regressor_t', torch.from_numpy(self.human_model.joint_regressor).float())
+
+        if self.use_ik_head:                                                        # [v11_ik_head]
+            self.smpl_head = KinematicIKHead(dim, self.n_dec, self.human_model_layer)
+            self.vposer = None
+        if self.ctx_reproj:                                                         # [G1] pelvis H36M cua mesh
+            reg_path = os.path.join(cfg.DATASET.jotr_data_root, 'Human36M', 'J_regressor_h36m_correct.npy')
+            self.register_buffer('j_h36m_ctx', torch.from_numpy(np.load(reg_path).astype(np.float32)),
+                                 persistent=False)
+
+    def ctx_proj(self, ctx, out, cam_bbox):
+        """[G1] Chieu khung xuong ctx (B, 17, 3) len anh crop (khung output_hm_shape) bang camera / pelvis cua mesh
+        du doan (detach) -> gradient CHI vao ctx. ctx o he camera that (nhu GT 3D) -> xoay nguoc CLIFF ve camera crop
+        nhu smpl_mesh_cam_render_det (v10_proj_grad)."""
+        mesh_crop = out['smpl_mesh_cam_render_det'].float()
+        with torch.no_grad():
+            pelvis = torch.matmul(self.j_h36m_ctx[None, 0:1], mesh_crop)            # (B, 1, 3) he camera crop
+        rel = (ctx - ctx[:, 0:1]).float()
+        if self.proj_grad and cam_bbox is not None:
+            cb = cam_bbox.float()
+            R_inv = view_rot_torch(-cb[:, 0], -cb[:, 1]).to(rel.dtype)              # camera that -> camera crop
+            rel = torch.einsum('bij,bkj->bki', R_inv, rel)
+        P = rel + pelvis
+        x = P[..., 0] / (P[..., 2] + 1e-4) * cfg.DATASET.focal[0] + cfg.DATASET.princpt[0]
+        y = P[..., 1] / (P[..., 2] + 1e-4) * cfg.DATASET.focal[1] + cfg.DATASET.princpt[1]
+        x = x / cfg.input_img_shape[1] * cfg.output_hm_shape[2]
+        y = y / cfg.input_img_shape[0] * cfg.output_hm_shape[1]
+        return torch.stack((x, y), dim=-1)                                          # (B, 17, 2)
 
     def encode_image(self, fmap, f16):
         B, _, h, w = fmap.shape
@@ -696,7 +814,9 @@ class V11Head(nn.Module):
         result = self.decode_smpl(per_layer_params[-1], is_train=is_train, cam_bbox=cam_bbox)
         result['refine_history'] = [
             self.decode_smpl(p, is_train=is_train, cam_bbox=cam_bbox) for p in per_layer_params[:-1]
-        ] if is_train else []
+        ] if (is_train and not self.use_ik_head) else []                          # [v11_ik_head] IK chi tang cuoi
+        if is_train and self.ctx_reproj:                                            # [G1] chieu 2D khung xuong
+            result['v11_ctx_proj'] = self.ctx_proj(j17_layers[-1], result, cam_bbox)
 
         result['ctx_3d'] = j17_layers[-1]
         result['privileged_3d'] = j17_layers[-1]
@@ -760,7 +880,14 @@ class V11Net(nn.Module):
             use_res6d_head=bool(cfg.MODEL.get('v11_res6d_head', False)),
             pose_tok_drop=float(cfg.MODEL.get('v11_pose_tok_drop', 0.0)),
             use_learn_gate=bool(cfg.MODEL.get('v11_learn_gate', False)),
+            use_ik_head=bool(cfg.MODEL.get('v11_ik_head', False)),
+            ctx_reproj=float(cfg.MODEL.get('v11_ctx_reproj_w', 0.0)) > 0.0,
         )
+        if bool(cfg.MODEL.get('v11_ik_head', False)):
+            assert bool(cfg.MODEL.get('v7_no_pose_param_loss', False)), \
+                'v11_ik_head can v7_no_pose_param_loss: True (goc do IK quyet dinh, loss goc NeuralAnnot mau thuan)'
+            print(f'===> v11_ik_head: IK lai (M {cfg.MODEL.v6_m_path}, 7 khop dau chuoi 6D tu anh) | '
+                  f'ctx_reproj_w {cfg.MODEL.get("v11_ctx_reproj_w", 0.0)}')
         self.joint_drop = float(cfg.MODEL.v11_joint_drop)
         print(f'===> FuseKin v11 (Bi-CrossAttn={cfg.MODEL.get("v11_bi_attn", False)} | '
               f'res6d_head={cfg.MODEL.get("v11_res6d_head", False)} [drop_ptok={cfg.MODEL.get("v11_pose_tok_drop", 0.0)}] | '
@@ -774,7 +901,8 @@ class V11Net(nn.Module):
 
     def train(self, mode=True):
         super().train(mode)
-        self.smpl_model.vposer.eval()
+        if self.smpl_model.vposer is not None:                                     # [v11_ik_head] khong co VPoser
+            self.smpl_model.vposer.eval()
         self.img_lifter.eval()
         self.refiner2d.eval()
         return self

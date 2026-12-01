@@ -383,6 +383,16 @@ cfg.MODEL.v11_pose_tok_drop = 0.0
 cfg.MODEL.v11_consist_w = 0.0
 cfg.MODEL.v11_learn_gate = False
 cfg.MODEL.v11_ref_heatmap = False
+# (2026-12-02) FuseKin v11 + IK lai (nguoi dung duyet), mac dinh TAT:
+#   - v11_ik_head      : thay head VPoser bang IK HybrIK tu khung xuong ctx (j3d tang cuoi): J29 = M x j3d,
+#                        beta = beta_xuong + dbeta, twist tu cap token cha-con; 7 khop dau chuoi (2 co chan, 2 ban chan,
+#                        dau, 2 co tay) = goc IK x phan du 6D doan TRUC TIEP tu token anh (M khong biet huong dau chi).
+#                        IK chi o tang cuoi (refine_history rong). Dung lai v6_m_path, v7_bone_gn_iters, v7_bone_beta_reg,
+#                        v7_dbeta_w; BAT BUOC v7_no_pose_param_loss: True.
+#   - v11_ctx_reproj_w : (G1) trong so loss chieu 2D truc tiep cho ctx_3d (khung xuong) len anh: H36M/MuCo so 2D mocap,
+#                        MSCOCO/CrowdPose so nhan tay hand17 (khi sup2d_aux_hand). Bu gradient ma IK chan (IK detach xuong).
+cfg.MODEL.v11_ik_head = False
+cfg.MODEL.v11_ctx_reproj_w = 0.0
 # --- FuseKin v12 (2026-11-29, nguoi dung duyet, lib/models/fusekin_v12.py): CM-PSHT 100% Thuan Mang No-ron ---
 #   Cross-Modal Part-Surface Hypergraph Transformer (KHONG IK, KHONG VPoser, KHONG nhanh xuong trung gian ctx_3d):
 #     - v12_use_lifter_lat : Cau noi phan bo an Diffusion (h_diff 512 chieu + DeepSets tren K gia thuyet).
