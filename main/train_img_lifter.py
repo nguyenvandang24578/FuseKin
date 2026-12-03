@@ -158,6 +158,13 @@ def main():
 
     begin = 1
     last_path = os.path.join(cfg.checkpoint_dir, 'last.pth.tar')
+    # [save_best_set] luu best.pth.tar theo mpjpe17 (gop mean) cua 1 tap danh gia nhanh; [save_epoch_ckpt] bat/tat epoch_XX
+    SAVE_EP = bool(L.get('save_epoch_ckpt', True))
+    BEST_SET = str(L.get('save_best_set', '') or '')
+    if BEST_SET:
+        assert BEST_SET in list(L.eval_sets or []), f'IMGLIFT.save_best_set={BEST_SET} phai nam trong eval_sets {list(L.eval_sets)}'
+    best_path = os.path.join(cfg.checkpoint_dir, 'best.pth.tar')
+    best_val, best_ep = float('inf'), -1
     if args.resume_training:
         ck = torch.load(last_path, map_location='cpu', weights_only=False)
         # Cac co moi khong doi shape tham so: phai kiem tra metadata, strict=True chua du.
@@ -183,7 +190,8 @@ def main():
         opt.load_state_dict(ck['optim_state'])
         sched.load_state_dict(ck['sched_state'])
         begin = ck['epoch'] + 1
-        log(f'===> resume tu epoch {ck["epoch"]}')
+        best_val, best_ep = float(ck.get('best_mpjpe', float('inf'))), int(ck.get('best_epoch', -1))
+        log(f'===> resume tu epoch {ck["epoch"]}' + (f' | best {BEST_SET} {best_val:.2f} (ep{best_ep})' if BEST_SET else ''))
 
     if L.get('init_ckpt', '') and not args.resume_training:
         # Khoi tao tu run khac (vd ftref last): lifter raw + EMA (+ Refiner raw + EMA), KHONG nap optimizer / lich lr
@@ -395,15 +403,17 @@ def main():
                         'cfg_file': args.cfg, 'init_refiner_ckpt': L.refiner_ckpt}
             ref_ep_abs = os.path.join(cfg.checkpoint_dir, f'refiner_epoch_{epoch:02d}.pth.tar')
             ref_last_abs = os.path.join(cfg.checkpoint_dir, 'refiner_last.pth.tar')
-            torch.save(ref_save, ref_ep_abs)
+            if SAVE_EP:
+                torch.save(ref_save, ref_ep_abs)
             torch.save(ref_save, ref_last_abs)
-            ref_ep_path = os.path.relpath(ref_ep_abs, cfg.root_dir)
+            ref_ep_path = os.path.relpath(ref_ep_abs if SAVE_EP else ref_last_abs, cfg.root_dir)
             ref_last_path = os.path.relpath(ref_last_abs, cfg.root_dir)
         ck = {'epoch': epoch, 'model_state': ema.state_dict(), 'imglift_arch': imglift_arch(),
               'refiner_ckpt': ref_ep_path, 'cfg_file': args.cfg}
         if SD:
             ck.update({'sd_arch': sd_arch(), 'sd_ckpt': L.sd_ckpt, 'sd_state': sd_ema.trainable_state()})
-        torch.save(ck, os.path.join(cfg.checkpoint_dir, f'epoch_{epoch:02d}.pth.tar'))
+        if SAVE_EP:
+            torch.save(ck, os.path.join(cfg.checkpoint_dir, f'epoch_{epoch:02d}.pth.tar'))
         last_ck = {**ck, 'refiner_ckpt': ref_last_path, 'raw_model_state': model.state_dict(),
                    'optim_state': opt.state_dict(), 'sched_state': sched.state_dict()}
         if SD:
@@ -411,17 +421,36 @@ def main():
         if FT_REF:
             last_ck['refiner_raw_state'] = refiner.state_dict()
             last_ck['refiner_ema_state'] = ema_ref.state_dict()
-        torch.save(last_ck, last_path)
+        if not BEST_SET:
+            torch.save(last_ck, last_path)
 
         for ei, (name, (loader, reg)) in enumerate(eval_loaders.items()):
             r = eval_img_lifter(ema, ema_ref if FT_REF else refiner, loader, DEVICE, reg, K=int(L.eval_K), S=int(L.eval_S),
                                 eta=float(L.eta), jpma_max_b=float(L.jpma_max_b), sd_enc=sd_ema)
             log(format_eval(f'{name} ep{epoch} (danh gia nhanh, EMA)', r))
+            if BEST_SET and name == BEST_SET:
+                cur = float(r['res']['mean']['mpjpe17'])
+                if cur < best_val:
+                    best_val, best_ep = cur, epoch
+                    best_ck = {**ck, 'best_mpjpe': best_val, 'best_set': BEST_SET}
+                    if FT_REF:
+                        # Refiner EMA cua epoch best (refiner_epoch_XX co the khong duoc luu)
+                        ref_best_abs = os.path.join(cfg.checkpoint_dir, 'refiner_best.pth.tar')
+                        torch.save(ref_save, ref_best_abs)
+                        best_ck['refiner_ckpt'] = os.path.relpath(ref_best_abs, cfg.root_dir)
+                    torch.save(best_ck, best_path)
+                    log(f'===> best {BEST_SET} mpjpe17 {best_val:.2f} (ep{epoch}) -> {best_path}')
+                else:
+                    log(f'===> best {BEST_SET} giu nguyen {best_val:.2f} (ep{best_ep}), ep{epoch} = {cur:.2f}')
             if SD and ei == 0 and bool(L.get('sd_eval_ablate', False)):
                 # Chan doan som: f8 SD = 0 (giu feat_j Refiner) -> SD co dong gop khong
                 r = eval_img_lifter(ema, refiner, loader, DEVICE, reg, K=int(L.eval_K), S=int(L.eval_S),
                                     eta=float(L.eta), jpma_max_b=float(L.jpma_max_b), sd_enc=sd_ema, ablate_sd=True)
                 log(format_eval(f'{name} ep{epoch} (danh gia nhanh, EMA, ABLATE SD)', r))
+        if BEST_SET:
+            # last luu SAU danh gia de giu best_mpjpe / best_epoch khi resume
+            last_ck.update({'best_mpjpe': best_val, 'best_epoch': best_ep})
+            torch.save(last_ck, last_path)
     log('Xong. Bao ket qua bang main/eval_img_lifter.py voi checkpoint/last.pth.tar (epoch cuoi).')
 
 
