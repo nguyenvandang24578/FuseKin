@@ -1,9 +1,9 @@
 # =====================================================================
 # train_v11_sb_jotrsup_fix_no3dpw256k_128k.yml (2026-12-04, nguoi dung duyet) -- §69b tren lifter BANG CHINH (khong 3DPW):
 #   = train_v11_sb_jotrsup_fix_clean5_128k.yml (§69b: 3DPW 76.62 / 51.34 / 92.56), CHI DOI:
-#     MODEL.imglift_checkpoint: img_lifter_v2_3dpw_clean5_128k/last -> img_lifter_v2_no3dpw_256k_fixflip/last (§72)
+#     MODEL.imglift_checkpoint: img_lifter_v2_3dpw_clean5_128k/last -> img_lifter_v2_no3dpw_256k_fixflip/best (§72b, chon theo 3DPW test)
 #   Refiner nap theo ck['refiner_ckpt'] cua lifter (van refiner2d_dense48_scratch). Toan pipeline KHONG dung 3DPW
-#   -> OC / PC bao toan bo sequence, so cong bang voi JOTR / DPMesh. CHAY SAU KHI lifter §72 train xong.
+#   -> OC / PC bao toan bo sequence, so cong bang voi JOTR / DPMesh. Lifter = best.pth.tar (nguoi dung chon 2026-12-04).
 # Chay (1 GPU):
 #   python main/train.py --cfg ./config/train_v11_sb_jotrsup_fix_no3dpw256k_128k.yml --exp_name v11_sb_jotrsup_fix_no3dpw256k_128k --gpu 0
 #   python -u main/test_student_3dpw_sets.py --cfg ./config/train_v11_sb_jotrsup_fix_no3dpw256k_128k.yml --ckpt experiment/v11_sb_jotrsup_fix_no3dpw256k_128k/checkpoint/last.pth.tar --sets 3dpw,3dpw-oc,3dpw-pc,3dpw-crowd --ocpc_mode all --gpu 0
@@ -47,7 +47,7 @@ MODEL:
   v10_rr_loss_w: 0.2
   v10_rr_tau3d: 0.08
   v10_rr_tau2d: 0.08
-  imglift_checkpoint: 'experiment/img_lifter_v2_no3dpw_256k_fixflip/checkpoint/last.pth.tar'   # (doi duy nhat) lifter khong 3DPW, sua flip (§72)
+  imglift_checkpoint: 'experiment/img_lifter_v2_no3dpw_256k_fixflip/checkpoint/best.pth.tar'   # (doi duy nhat) lifter khong 3DPW, sua flip, BEST theo 3DPW (§72b)
   imglift_K: 5
   imglift_S: 2
   v9_reproj_w: 1.0             # trong so giam sat vi tri lay mau 2D qua cac lop
