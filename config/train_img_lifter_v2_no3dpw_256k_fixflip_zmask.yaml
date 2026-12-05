@@ -9,6 +9,7 @@
 # Chay:
 #   python main/train_img_lifter.py --cfg config/train_img_lifter_v2_no3dpw_256k_fixflip_zmask.yaml --exp_name img_lifter_v2_no3dpw_256k_fixflip_zmask --gpu 0
 #   python main/eval_img_lifter.py --cfg config/train_img_lifter_v2_no3dpw_256k_fixflip_zmask.yaml --ckpt experiment/img_lifter_v2_no3dpw_256k_fixflip_zmask/checkpoint/best.pth.tar --sets 3dpw,3dpw-oc,3dpw-pc,3dpw-crowd --ocpc_mode all --gpu 0
+# 2026-12-05: end_epoch 50 -> 30, lr_step [15,25,33,40,46] -> [9,15,20,24,28] (nguoi dung yeu cau; 50 epoch qua dai).
 # So sanh: §72b (best vs best): 3DPW 73.87 / 49.35, OC 73.77, PC 84.10, Crowd 81.66.
 # =====================================================================
 
@@ -37,9 +38,9 @@ TRAIN:
   dataset_ratio: [0.25, 0.25, 0.25, 0.25]   # Human36M, MuCo, MSCOCO, CrowdPose
   samples_per_epoch: 256000                  # (moi) 4000 iter / epoch voi batch 64
   sup3d_mocap_only: True   # (moi) is_3D = 0 o MSCOCO / CrowdPose
-  end_epoch: 50             # (moi) 50 epoch
+  end_epoch: 30             # (2026-12-05) 30 epoch (~120k iter), ngan hon baseline 50 epoch
   lr: 0.0002
-  lr_step: [15, 25, 33, 40, 46]   # (moi, 2026-12-04) 5 bac giam lr x0.5: 2e-4 -> 6.25e-6
+  lr_step: [9, 15, 20, 24, 28]    # (2026-12-05) lich cu x0.6, van 5 bac giam lr x0.5: 2e-4 -> 6.25e-6
   lr_factor: 0.5
 
 TEST:

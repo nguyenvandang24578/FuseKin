@@ -1,0 +1,80 @@
+# =====================================================================
+# train_img_lifter_v2_no3dpw_256k_fixflip_zmask.yaml (2026-12-05, nguoi dung duyet) -- = train_img_lifter_v2_no3dpw_256k_fixflip.yaml, DOI:
+#   1) TRAIN.sup3d_mocap_only: True  -> meta is_3D = 0 cho MSCOCO / CrowdPose (3D gia), 1 cho Human36M / MuCo.
+#      (o lifter chi dung de lay is_3D; cac nhanh loss 3D / hand-label cua Student khong chay o day)
+#   2) IMGLIFT.pseudo_z_w: 0.0 -> KHONG phat truc z (do sau) tren mau 3D gia; x, y, bone van phat; loss goc nhan cung he so.
+#      3D gia van duoc dung lam x_t dau vao khuech tan.
+# KIEM TRA MASK TRUOC KHI TRAIN:
+#   python tools/check_z_mask.py --cfg config/train_img_lifter_v2_no3dpw_256k_fixflip_zmask.yaml
+# Chay:
+#   python main/train_img_lifter.py --cfg config/train_img_lifter_v2_no3dpw_256k_fixflip_zmask.yaml --exp_name img_lifter_v2_no3dpw_256k_fixflip_zmask --gpu 0
+#   python main/eval_img_lifter.py --cfg config/train_img_lifter_v2_no3dpw_256k_fixflip_zmask.yaml --ckpt experiment/img_lifter_v2_no3dpw_256k_fixflip_zmask/checkpoint/best.pth.tar --sets 3dpw,3dpw-oc,3dpw-pc,3dpw-crowd --ocpc_mode all --gpu 0
+# So sanh: §72b (best vs best): 3DPW 73.87 / 49.35, OC 73.77, PC 84.10, Crowd 81.66.
+# =====================================================================
+
+update_bbox: True
+DATASET:
+  train_list: ['Human36M', 'MuCo', 'MSCOCO', 'CrowdPose']   # KHONG 3dpw-train (giao thuc JOTR / DPMesh)
+  workers: 8
+  pw3d_2d_source: 'openpose'     # danh gia: OpenPose (3DPW / OC / PC), Higher-HRNet (Crowd)
+  halpe26_conf_thr: 0.3
+  lift_soft_conf: False
+  h36m_2d_source: 'gt_posefix'
+  muco_2d_source: 'gt_posefix'
+  coco_2d_source: 'gt_posefix'
+  crowdpose_2d_source: 'gt_posefix'
+  jotr_strict: True
+  posefix_scale: 1.0       # cung phan bo dau vao voi luc train Refiner
+  posefix_fast: True
+  fusekin_unified: True    # mau train thong nhat 4 bo: anh + 2D + GT 3D tu mesh
+  fix_crowdpose_flip: True # (moi) sua bug cap lat CrowdPose
+  drop_raw_smpl_stats: True
+
+TRAIN:
+  print_freq: 20
+  batch_size: 64
+  shuffle: True
+  dataset_ratio: [0.25, 0.25, 0.25, 0.25]   # Human36M, MuCo, MSCOCO, CrowdPose
+  samples_per_epoch: 256000                  # (moi) 4000 iter / epoch voi batch 64
+  sup3d_mocap_only: True   # (moi) is_3D = 0 o MSCOCO / CrowdPose
+  end_epoch: 50             # (moi) 50 epoch
+  lr: 0.0002
+  lr_step: [15, 25, 33, 40, 46]   # (moi, 2026-12-04) 5 bac giam lr x0.5: 2e-4 -> 6.25e-6
+  lr_factor: 0.5
+
+TEST:
+  batch_size: 64
+  shuffle: False
+
+REFINE2D:
+  deconv_ch: 256           # phai khop Refiner (256 + 1024 F16 = 1280 kenh feat_j)
+
+IMGLIFT:
+  refiner_ckpt: 'experiment/refiner2d_dense48_scratch/checkpoint/last.pth.tar'
+  vit_glob_img: True       # [MOI] vector anh toan cuc TB(f8) -> c_j (nhu VitLifter)
+  use_f16_feat: True       # [MOI] lay mau F16 (1024 kenh) tai xy Refiner noi vao feat_j (1280 kenh)
+  num_ctx: 48              # 48 diem day cua Refiner -> token ngu canh
+  markov_layer: True       # truyen tin theo xuong giua 17 khop, moi block
+  markov_gate_b: True      # cong theo do bat dinh b cua Refiner
+  w_bone: 0.5              # L1 do dai 16 xuong (met)
+  w_angle: 0.1             # (cos goc 2 xuong noi tiep: du doan - GT)^2
+  embed_dim: 512
+  depth: 8
+  num_heads: 8
+  mlp_ratio: 2.0
+  drop_path: 0.1
+  timesteps: 1000
+  scale: 3.0
+  train_xy_noise: 0.0      # [MOI] tat nhieu Gauss chong len xy sau Refiner
+  input_drop_prob: 0.0     # [MOI] tat xoa khop chong len PoseFix 1.0
+  weight_decay: 0.01
+  ema_decay: 0.999
+  eval_sets: ['3dpw', '3dpw-pc', '3dpw-crowd']
+  eval_max_samples: 3000
+  pseudo_z_w: 0.0          # (moi) khong phat z tren mau 3D gia
+  save_epoch_ckpt: False   # (moi) khong luu epoch_XX.pth.tar
+  save_best_set: '3dpw'    # (moi) luu best.pth.tar theo mpjpe17 3DPW (danh gia nhanh, 3000 mau dau TEST) + last.pth.tar
+  eval_K: 5
+  eval_S: 2
+  eta: 1.0
+  jpma_max_b: 3.0
