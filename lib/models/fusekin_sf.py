@@ -508,8 +508,15 @@ class SFHead(nn.Module):
 class SFNet(nn.Module):
     """Vo boc: Backbone ResNet-50 + Refiner2D / ImgLifter dong bang (giong V11Net) + SFHead."""
     lift = V11Net.lift
-    train = V11Net.train
     forward = V11Net.forward
+
+    def train(self, mode=True):
+        # Viet lai (khong muon V11Net.train vi ham do goi super() gan voi lop V11Net)
+        super().train(mode)
+        self.smpl_model.vposer.eval()
+        self.img_lifter.eval()
+        self.refiner2d.eval()
+        return self
 
     def __init__(self):
         super().__init__()
