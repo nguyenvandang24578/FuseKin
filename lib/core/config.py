@@ -362,6 +362,13 @@ cfg.MODEL.v10_ctx_to_smpl = False
 #     3) Kinematics-Grounded VPoser Cascade: dua thang J^(l), 16 huong xuong don vi (co grad) va 16 do dai xuong vao
 #        root_pose_head, vposer_head, shape_head (+ CLIFF cam_bbox + view_rot). Mac dinh TAT.
 cfg.MODEL.v11_e2e = False
+# [sf_e2e] (2026-12-06, nguoi dung duyet) FuseKin Skeleton-First (lib/models/fusekin_sf.py, thiet ke 03_MODEL_ARCHITECTURE_IDEA.md):
+#   GD1 khong dung anh (r3D, r2D -> GCN xuong co cong r3D -> j3d_init -> token thuan xuong) -> 4 tang [fusion tach
+#   qpos_3d / qpos_2d | HyperGCN sach + 6 cap doi xung] -> head SMPL theo thu tu vat ly chay 1 lan (train: ap phu o
+#   tang giua de tinh loss nhu refine_history). Dung lai cac key v11_* (dim, so tang, drop3d, corrupt, bi_attn) va
+#   cung bo loss voi v11. Uu tien hon v11_e2e trong models.ARTS.get_model. Mac dinh TAT.
+cfg.MODEL.sf_e2e = False
+cfg.MODEL.sf_gcn_rounds = 2          # so vong truyen tin cua GCN cay xuong o GD1
 cfg.MODEL.v11_dim = 256
 cfg.MODEL.v11_enc_layers = 3
 cfg.MODEL.v11_dec_layers = 4

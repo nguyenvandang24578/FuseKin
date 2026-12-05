@@ -204,6 +204,9 @@ class ARTS(nn.Module):
 
 
 def get_model(num_joint, embed_dim, depth=None):
+    if cfg.MODEL.get('sf_e2e', False):                 # FuseKin Skeleton-First (2026-12-06), uu tien hon v11_e2e
+        from models.fusekin_sf import SFNet
+        return SFNet()
     if cfg.MODEL.get('v12_e2e', False):                # FuseKin v12: CM-PSHT Sieu do thi Bo phan-Be mat + 6D vong kin (2026-11-29)
         from models.fusekin_v12 import V12Net
         return V12Net()
