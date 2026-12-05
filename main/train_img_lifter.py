@@ -165,6 +165,11 @@ def main():
         assert BEST_SET in list(L.eval_sets or []), f'IMGLIFT.save_best_set={BEST_SET} phai nam trong eval_sets {list(L.eval_sets)}'
     best_path = os.path.join(cfg.checkpoint_dir, 'best.pth.tar')
     best_val, best_ep = float('inf'), -1
+    # [pseudo_z_w] che truc z tren mau 3D gia; neu is_3D khong ve 0 o COCO / CrowdPose thi mask am tham khong co tac dung -> dung ngay
+    PSEUDO_ZW = float(L.get('pseudo_z_w', 1.0))
+    if PSEUDO_ZW != 1.0:
+        assert bool(cfg.TRAIN.get('sup3d_mocap_only', False)), \
+            'IMGLIFT.pseudo_z_w != 1 can TRAIN.sup3d_mocap_only: True (de is_3D = 0 o MSCOCO / CrowdPose)'
     if args.resume_training:
         ck = torch.load(last_path, map_location='cpu', weights_only=False)
         # Cac co moi khong doi shape tham so: phai kiem tra metadata, strict=True chua du.
@@ -256,6 +261,12 @@ def main():
             cam = inputs['cam_bbox'].to(DEVICE).float()
             gt3d = targets['orig_joint_cam'].to(DEVICE).float()                   # (B,17,3) met, dinh nghia mesh
             valid = meta['is_valid_fit'].to(DEVICE).float().reshape(B)
+            is3d = meta['is_3D'].to(DEVICE).float().reshape(B) if 'is_3D' in meta else None   # 1 = mocap, 0 = 3D gia
+            if PSEUDO_ZW != 1.0:
+                assert is3d is not None, 'meta khong co is_3D -> khong che z duoc'
+                if i == 0 and epoch == begin:
+                    log(f'[mask z] batch dau: {int((is3d < 0.5).sum())}/{B} mau 3D gia (is_3D = 0), '
+                        f'{int((is3d > 0.5).sum())}/{B} mau mocap (is_3D = 1); pseudo_z_w = {PSEUDO_ZW}')
             drop = (torch.rand_like(jm) < float(L.input_drop_prob)).float() * (jm > 0).float()
             jm_in = jm * (1 - drop)                                               # detector "bo sot"
             NC = int(L.num_ctx)                                                   # >0: them diem day lam ngu canh
@@ -323,7 +334,8 @@ def main():
                     run['kd_nce'] += float(nce)
             else:
                 loss, _ = model.loss(gt3d, cond7, fj, f8, valid,
-                                     w_bone=float(L.w_bone), w_angle=float(L.w_angle))   # 0 = tat (chi MPJPE)
+                                     w_bone=float(L.w_bone), w_angle=float(L.w_angle),   # 0 = tat (chi MPJPE)
+                                     is3d=is3d, pseudo_z_w=PSEUDO_ZW)
             if FT_REF:
                 # Loss 2D Refiner giong train_refiner2d.py (target 'mesh'): 17 khop tu mesh GT (+ diem day);
                 # khop bi bo o dau vao (input_drop) van duoc giam sat
@@ -370,6 +382,8 @@ def main():
             run['bone'] += tm.get('bone', 0.0)
             run['angle'] += tm.get('angle', 0.0)
             run['total'] += tm['total']
+            for k_m in ('n_valid', 'n_pseudo', 's_mocap', 's_pxy', 's_pfull'):   # theo doi mask z
+                run[k_m] = run.get(k_m, 0.0) + tm.get(k_m, 0.0)
             run['xy_err_px'] += float(xy_err)
             nb += 1
             if i % cfg.TRAIN.print_freq == 0:
@@ -394,6 +408,14 @@ def main():
             + (f' | InfoNCE {run["kd_nce"] / count:.4f} (x {float(L.kd_nce_w)} = '
                f'{float(L.kd_nce_w) * run["kd_nce"] / count:.5f}; tren {NCE_FEAT}, muc ngau nhien ~{NCE_REF:.2f})'
                if KD and float(L.kd_nce_w) > 0 else ''))
+
+        if PSEUDO_ZW != 1.0 or run.get('n_pseudo', 0.0) > 0:
+            n_v = max(run.get('n_valid', 0.0), 1.0)
+            n_p = run.get('n_pseudo', 0.0)
+            n_m = max(n_v - n_p, 1.0)
+            log(f'  [mask z] epoch {epoch}: mau 3D gia {100 * n_p / n_v:.1f}% | mocap xyz {run.get("s_mocap", 0.0) / n_m:.1f} mm'
+                f' | gia: xy {run.get("s_pxy", 0.0) / max(n_p, 1.0):.1f} mm, xyz {run.get("s_pfull", 0.0) / max(n_p, 1.0):.1f} mm'
+                f' (xyz - xy lon = z mau gia khong bi phat, dung ky vong khi pseudo_z_w = 0)')
 
         ref_ep_path = ref_last_path = L.refiner_ckpt
         if FT_REF:

@@ -78,6 +78,40 @@ def bone_angle_losses(pred, gt, paper=False):
     return bone, angle
 
 
+def pseudo_sample_w(is3d, pseudo_z_w=1.0):
+    """[pseudo_z_w] Trong so theo mau (B,): 1 cho mau 3D that (is3d == 1), pseudo_z_w cho mau 3D gia (is3d == 0).
+    Tra None khi khong can che (is3d None hoac pseudo_z_w == 1) -> giu dung hanh vi cu."""
+    if is3d is None or float(pseudo_z_w) == 1.0:
+        return None
+    s = is3d.float().reshape(-1)
+    return s + (1.0 - s) * float(pseudo_z_w)
+
+
+def masked_pose_err(pred, gt, is3d=None, pseudo_z_w=1.0):
+    """Sai so L2 theo tung mau (B,) = TB tren 17 khop cua ||pred - gt||; pred, gt (B, 17, 3) met.
+    Mau 3D gia (is3d == 0): truc z (do sau, cot 2) nhan trong so pseudo_z_w (0 = khong phat z, chi phat x, y).
+    Mau 3D that (is3d == 1) va truong hop is3d None / pseudo_z_w == 1: nhu cu (norm tren 3 truc)."""
+    d = pred - gt
+    sw = pseudo_sample_w(is3d, pseudo_z_w)
+    if sw is not None:
+        d = torch.cat([d[..., :2], d[..., 2:] * sw[:, None, None]], dim=-1)
+    return torch.norm(d, dim=-1).mean(-1)
+
+
+@torch.no_grad()
+def mask_monitor(pred, gt, is3d, valid):
+    """Chi de log: so mau gia / mocap trong batch va TONG sai so (mm) tung nhom (chua chia). pred, gt (B, 17, 3)."""
+    v = valid.float().reshape(-1)
+    s3 = is3d.float().reshape(-1)
+    m_pseudo, m_mocap = v * (1.0 - s3), v * s3
+    d = pred - gt
+    full = torch.norm(d, dim=-1).mean(-1) * 1000.0                           # xyz, mm
+    xy = torch.norm(d[..., :2], dim=-1).mean(-1) * 1000.0                    # chi x, y, mm
+    return {'n_valid': float(v.sum()), 'n_pseudo': float(m_pseudo.sum()),
+            's_mocap': float((full * m_mocap).sum()), 's_pxy': float((xy * m_pseudo).sum()),
+            's_pfull': float((full * m_pseudo).sum())}
+
+
 class MarkovLayer(nn.Module):
     """Truyen tin theo xuong giua 17 token khop (xem docstring dau file). h (N,17,D) da norm; log_b (N,17) / None."""
 
@@ -306,8 +340,9 @@ class ImgLifter(nn.Module):
         return p - p[:, 0:1, :]                                             # root-relative, met
 
     def loss(self, pose_3d, cond7, feat_j, f8, valid=None, w_bone=0.0, w_angle=0.0, t=None, noise=None,
-             return_hidden=False):
+             return_hidden=False, is3d=None, pseudo_z_w=1.0):
         """pose_3d (B,17,3) GT met root-relative. valid (B,) 0/1. Tra (loss tong, pred_x0).
+        [pseudo_z_w] is3d (B,) 0/1 (0 = 3D gia): mau is3d == 0 nhan trong so z = pseudo_z_w trong MPJPE va loss goc.
         Tung thanh phan (MPJPE / bone / angle, chua nhan trong so) luu o self.last_terms de log."""
         B = pose_3d.shape[0]
         x0 = ((pose_3d - pose_3d[:, 0:1]) * self.scale).clamp(-1.1 * self.scale, 1.1 * self.scale)
@@ -329,15 +364,19 @@ class ImgLifter(nn.Module):
         gt = pose_3d - pose_3d[:, 0:1]
         v = torch.ones(B, device=pose_3d.device) if valid is None else valid.float()
         vs = v.sum().clamp_min(1.0)
-        err = torch.norm(pred - gt, dim=-1).mean(-1)                        # (B,)
+        err = masked_pose_err(pred, gt, is3d, pseudo_z_w)                   # (B,) [pseudo_z_w] che z tren mau 3D gia
+        sw = pseudo_sample_w(is3d, pseudo_z_w)                              # (B,) hoac None (khong che)
         terms = {'mpjpe': (err * v).sum() / vs}
         total = terms['mpjpe']
         if w_bone > 0 or w_angle > 0:
             bone, angle = bone_angle_losses(pred, gt, paper=self.bone_paper)
-            terms['bone'], terms['angle'] = (bone * v).sum() / vs, (angle * v).sum() / vs
+            ang_w = v if sw is None else v * sw                             # loss goc phu thuoc z -> nhan cung he so
+            terms['bone'], terms['angle'] = (bone * v).sum() / vs, (angle * ang_w).sum() / vs
             total = total + float(w_bone) * terms['bone'] + float(w_angle) * terms['angle']
         self.last_terms = {k: float(x.detach()) for k, x in terms.items()}
         self.last_terms['total'] = float(total.detach())
+        if is3d is not None:                                                # theo doi mask (chi de log)
+            self.last_terms.update(mask_monitor(pred.detach(), gt.detach(), is3d, v))
         if return_hidden:
             return total, pred, hid                                         # hid (B,17,D) token an lop cuoi
         return total, pred

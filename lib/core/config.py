@@ -704,6 +704,10 @@ cfg.IMGLIFT.eval_max_samples = 3000
 # '' = tat. Luu y: danh gia nhanh la tap TEST (eval_max_samples mau dau) -> best la chon theo test.
 cfg.IMGLIFT.save_epoch_ckpt = True
 cfg.IMGLIFT.save_best_set = ''
+# [pseudo_z_w] (2026-12-05) he so truc z (do sau) cua loss lifter tren mau 3D GIA (is_3D == 0: MSCOCO / CrowdPose, mesh NeuralAnnot).
+#   1.0 = nhu cu (phat day du x, y, z). 0.0 = KHONG phat z tren mau 3D gia (chi phat x, y); loss goc tren mau do cung nhan he so nay.
+#   Mau mocap (Human36M / MuCo, is_3D == 1) luon phat day du. Bat buoc kem TRAIN.sup3d_mocap_only: True (de is_3D = 0 o COCO / CrowdPose).
+cfg.IMGLIFT.pseudo_z_w = 1.0
 cfg.IMGLIFT.eval_K = 5                 # so gia thuyet / buoc DDIM khi danh gia nhanh
 cfg.IMGLIFT.eval_S = 2
 cfg.IMGLIFT.eta = 1.0                  # DDIM eta
