@@ -22,6 +22,7 @@ sys.path.append('./')
 os.environ["OMP_NUM_THREADS"] = "1"
 import argparse
 import json
+import math
 import random
 
 parser = argparse.ArgumentParser(description='Train Refiner 2D')
@@ -62,6 +63,52 @@ np.random.seed(args.seed)
 torch.manual_seed(args.seed)
 DEVICE = torch.device('cuda')
 R = cfg.REFINE2D
+
+
+# [input_corrupt_prob] 4 chi H36M-17 va cap trai-phai tuong ung
+CORRUPT_LIMBS = ((1, 2, 3), (4, 5, 6), (11, 12, 13), (14, 15, 16))      # chan P, chan T, tay T, tay P
+LEG_PAIRS = ((1, 4), (2, 5), (3, 6))
+ARM_PAIRS = ((11, 14), (12, 15), (13, 16))
+
+
+def corrupt_2d_input(xy, jm, prob):
+    """Lam hong 2D DAU VAO cua Refiner (chi luc train). xy (B, 17, 2) [-1, 1], jm (B, 17) mask. Moi mau bi chon voi
+    xac suat prob nhan 1 kieu loi ngau nhien: 0 dao trai-phai 1 chi, 1 xoay vong nhan trong 1 chi, 2 nhay 1-3 khop
+    sang vi tri khop khac (+ nhieu nho), 3 dich ca chi 1 khoang ~ kich thuoc nguoi (nguoi ben canh).
+    Tra (xy moi, jm moi (doi cung toa do khi hoan doi), so mau bi lam hong)."""
+    B = xy.shape[0]
+    if prob <= 0.0:
+        return xy, jm, 0
+    sel = (torch.rand(B, device=xy.device) < float(prob)).nonzero().flatten().tolist()
+    if not sel:
+        return xy, jm, 0
+    xy, jm = xy.clone(), jm.clone()
+    kinds = torch.randint(0, 4, (len(sel),)).tolist()
+    limbs = torch.randint(0, 4, (len(sel),)).tolist()
+    for b, k, l in zip(sel, kinds, limbs):
+        ch = list(CORRUPT_LIMBS[l])
+        if k == 0:                                                         # dao trai-phai 1 chi
+            for a, c in (LEG_PAIRS if l < 2 else ARM_PAIRS):
+                xy[b, [a, c]] = xy[b, [c, a]]
+                jm[b, [a, c]] = jm[b, [c, a]]
+        elif k == 1:                                                       # xoay vong nhan: goc <- giua <- dau <- goc
+            rot = [ch[1], ch[2], ch[0]]
+            xy[b, ch] = xy[b, rot]
+            jm[b, ch] = jm[b, rot]
+        elif k == 2:                                                       # nhay 1-3 khop sang vi tri khop khac
+            for _ in range(int(torch.randint(1, 4, (1,)))):
+                dst, src = torch.randint(0, 17, (2,)).tolist()
+                xy[b, dst] = xy[b, src] + 0.03 * torch.randn(2, device=xy.device)
+        else:                                                              # ca chi lech sang nguoi ben canh
+            vis = jm[b] > 0
+            if int(vis.sum()) > 1:
+                size = float((xy[b, vis].max(0).values - xy[b, vis].min(0).values).max())
+            else:
+                size = 0.5
+            ang = float(torch.rand(1)) * 2 * math.pi
+            mag = size * (0.5 + 0.5 * float(torch.rand(1)))
+            xy[b, ch] = xy[b, ch] + torch.tensor([math.cos(ang), math.sin(ang)], device=xy.device) * mag
+    return xy.clamp(-1.0, 1.0), jm, len(sel)
 
 
 def main():
@@ -106,9 +153,10 @@ def main():
         log(f'===> resume tu epoch {ck["epoch"]}')
 
     hm = torch.tensor([cfg.output_hm_shape[2], cfg.output_hm_shape[1]], dtype=torch.float32, device=DEVICE)
+    best_px, best_ep = float('inf'), -1                                        # [save_best_set]
     for epoch in range(begin, cfg.TRAIN.end_epoch + 1):
         model.train()
-        run = {k: 0.0 for k in ('loss', 'coord', 'heat', 'nll', 'err_px', 'in_err_px')}
+        run = {k: 0.0 for k in ('loss', 'coord', 'heat', 'nll', 'err_px', 'in_err_px', 'corrupt_frac')}
         nb = 0
         pbar = tqdm(train_loader, desc=f'Epoch {epoch}')
         for i, (inputs, targets, meta) in enumerate(pbar):
@@ -126,8 +174,10 @@ def main():
             if NUM_DENSE:                                                         # + diem day (dinh mesh GT)
                 tgt = torch.cat([tgt, targets['dense_img'].to(DEVICE).float() / hm * 2 - 1], 1)
                 valid = torch.cat([valid, (meta['dense_trunc'].to(DEVICE).float().reshape(B, -1) > 0).float()], 1)
-            drop =(torch.rand_like(jm) < float(R.input_drop_prob)).float() * (jm > 0).float()
-            jm_in = jm * (1 - drop)                                               # khop bi bo: van giam sat
+            # [input_corrupt_prob] lam hong 2D dau vao (nhan dich valid / tgt tinh tu jm goc, giu nguyen)
+            j2, jm_c, n_cor = corrupt_2d_input(j2, jm, float(R.get('input_corrupt_prob', 0.0)))
+            drop =(torch.rand_like(jm_c) < float(R.input_drop_prob)).float() * (jm_c > 0).float()
+            jm_in = jm_c * (1 - drop)                                             # khop bi bo: van giam sat
             out = model(img, j2 * (jm_in > 0).unsqueeze(-1), jm_in.unsqueeze(-1))
             loss, parts = refiner_losses(out, tgt, valid, sigma=float(R.heat_sigma), w_coord=float(R.w_coord),
                                          w_heat=float(R.w_heat), w_nll=float(R.w_nll))
@@ -142,6 +192,7 @@ def main():
             for k in ('coord', 'heat', 'nll', 'err_px'):
                 run[k] += parts[k]
             run['in_err_px'] += float(in_err)
+            run['corrupt_frac'] += n_cor / B                                     # ti le mau bi lam hong
             nb += 1
             if i % cfg.TRAIN.print_freq == 0:
                 pbar.set_postfix_str(f'loss {run["loss"] / nb:.3f} | loi 2D vao / ra '
@@ -152,12 +203,25 @@ def main():
 
         ck = {'epoch': epoch, 'model_state': model.state_dict(), 'refine2d_arch': refine2d_arch(),
               'cfg_file': args.cfg}
-        torch.save(ck, os.path.join(cfg.checkpoint_dir, f'epoch_{epoch:02d}.pth.tar'))
+        if bool(R.get('save_epoch_ckpt', True)):                              # (2026-12-06) False -> chi last + best
+            torch.save(ck, os.path.join(cfg.checkpoint_dir, f'epoch_{epoch:02d}.pth.tar'))
         torch.save({**ck, 'optim_state': opt.state_dict(), 'sched_state': sched.state_dict()}, last_path)
 
+        best_set = str(R.get('save_best_set', '') or '')
         for name, loader in eval_loaders.items():
             r = eval_refiner(model, loader, DEVICE, far_ratio=float(R.far_ratio))
             log(format_result(f'{name} ep{epoch} (danh gia nhanh, {len(loader.dataset)} mau)', r))
+            if name == best_set:
+                # [save_best_set] best.pth.tar theo Ref px (refine_det) cua danh gia nhanh tap nay
+                cur = float(r['px']['refine_det'])
+                if cur < best_px:
+                    best_px, best_ep = cur, epoch
+                    torch.save({**ck, 'best_px': best_px}, os.path.join(cfg.checkpoint_dir, 'best.pth.tar'))
+                    log(f'===> best {best_set} Ref px {best_px:.3f} (ep{epoch}) -> best.pth.tar')
+                else:
+                    log(f'===> best {best_set} giu nguyen {best_px:.3f} (ep{best_ep}), ep{epoch} = {cur:.3f}')
+        if best_set and best_set not in eval_loaders:
+            log(f'[CANH BAO] save_best_set={best_set} khong co trong REFINE2D.eval_sets -> khong luu best')
     log('Xong. Bao ket qua bang main/eval_refiner2d.py voi checkpoint/last.pth.tar (epoch cuoi).')
 
 

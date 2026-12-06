@@ -688,6 +688,11 @@ cfg.REFINE2D.input_drop_prob = 0.1         # bo ngau nhien khop dau vao (mask 0)
 #   xoay vong nhan trong 1 chi (kieu bug flip CrowdPose cu), nhay 1-3 khop sang vi tri khop khac, dich ca chi sang
 #   nguoi ben canh. 0 = TAT (hanh vi cu).
 cfg.REFINE2D.input_corrupt_prob = 0.0
+# [save_epoch_ckpt / save_best_set] (2026-12-06) luu checkpoint Refiner: save_epoch_ckpt False -> bo epoch_XX.pth.tar
+#   (van luu last.pth.tar); save_best_set = ten tap trong eval_sets (vd '3dpw') -> them best.pth.tar theo Ref px (refine_det)
+#   cua danh gia nhanh tap do. Mac dinh giu hanh vi cu (luu moi epoch, khong best). Bao cao van dung last.
+cfg.REFINE2D.save_epoch_ckpt = True
+cfg.REFINE2D.save_best_set = ''
 cfg.REFINE2D.weight_decay = 1e-4
 cfg.REFINE2D.eval_sets = ['3dpw', '3dpw-pc', '3dpw-crowd']   # danh gia nhanh moi epoch (chi log, KHONG chon ckpt)
 cfg.REFINE2D.eval_max_samples = 3000       # so mau dau moi tap khi danh gia nhanh (0 = toan bo)
