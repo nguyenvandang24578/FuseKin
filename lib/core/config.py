@@ -683,6 +683,11 @@ cfg.REFINE2D.w_coord = 1.0                 # L1 toa do soft-argmax (don vi o luo
 cfg.REFINE2D.w_heat = 0.1                  # CE phan bo softmax heatmap vs Gauss muc tieu (chuan hoa)
 cfg.REFINE2D.w_nll = 0.1                   # Laplace NLL cho log_b (loi detach, dac trung vao head detach)
 cfg.REFINE2D.input_drop_prob = 0.1         # bo ngau nhien khop dau vao (mask 0) luc train -> hoc dien khop thieu
+# [input_corrupt_prob] (2026-12-06, nguoi dung duyet) xac suat 1 mau bi lam hong 2D DAU VAO luc train (nhan dich giu nguyen),
+#   mo phong loi OpenPose khi che khuat / dong nguoi; moi mau chon ngau nhien 1 trong 4 kieu: dao trai-phai 1 chi,
+#   xoay vong nhan trong 1 chi (kieu bug flip CrowdPose cu), nhay 1-3 khop sang vi tri khop khac, dich ca chi sang
+#   nguoi ben canh. 0 = TAT (hanh vi cu).
+cfg.REFINE2D.input_corrupt_prob = 0.0
 cfg.REFINE2D.weight_decay = 1e-4
 cfg.REFINE2D.eval_sets = ['3dpw', '3dpw-pc', '3dpw-crowd']   # danh gia nhanh moi epoch (chi log, KHONG chon ckpt)
 cfg.REFINE2D.eval_max_samples = 3000       # so mau dau moi tap khi danh gia nhanh (0 = toan bo)

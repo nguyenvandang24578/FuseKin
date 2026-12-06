@@ -1,0 +1,63 @@
+# =====================================================================
+# train_refiner2d_jotr_mesh_dense48_scratch_fixflip_corrupt.yaml (2026-12-06, nguoi dung duyet) -- §78:
+#   = train_refiner2d_jotr_mesh_dense48_scratch_fixflip.yaml (§73), CHI THEM REFINE2D.input_corrupt_prob: 0.3
+#   (lam hong 2D dau vao co chu dich: dao trai-phai, xoay vong nhan trong chi, nhay khop, chi lech sang nguoi ben canh).
+#   Gia thuyet: bug flip cu vo tinh la augmentation (§73b: ban sua flip kem hon ban cu). Ngan sach 64k x 20 epoch nhu cu.
+# Chay:
+#   python main/train_refiner2d.py --cfg config/train_refiner2d_jotr_mesh_dense48_scratch_fixflip_corrupt.yaml --exp_name refiner2d_dense48_scratch_fixflip_corrupt --gpu 0
+#   python main/eval_refiner2d.py --cfg config/train_refiner2d_jotr_mesh_dense48_scratch_fixflip_corrupt.yaml --ckpt experiment/refiner2d_dense48_scratch_fixflip_corrupt/checkpoint/last.pth.tar --sets 3dpw,3dpw-oc,3dpw-pc,3dpw-crowd --ocpc_mode all --gpu 0
+# So sanh: §69c (cu) Ref px 6.48 / 7.16 / 6.56 / 6.82; §73b (fixflip) 7.20 / 8.10 / 7.50 / 7.76.
+# =====================================================================
+
+update_bbox: True          # giong JOTR yml
+DATASET:
+  train_list: ['Human36M', 'MuCo', 'MSCOCO', 'CrowdPose']   # KHONG 3dpw-train
+  workers: 8
+  pw3d_2d_source: 'openpose'     # danh gia: OpenPose (3DPW / OC / PC), Higher-HRNet (Crowd)
+  halpe26_conf_thr: 0.3
+  lift_soft_conf: False    # mask nhi phan, giong lifter jotr
+  h36m_2d_source: 'gt_posefix'
+  muco_2d_source: 'gt_posefix'
+  coco_2d_source: 'gt_posefix'
+  crowdpose_2d_source: 'gt_posefix'
+  jotr_strict: True
+  posefix_scale: 1.0
+  posefix_fast: True       # giong tung bit ban goc, nhanh ~10%
+  fusekin_unified: True    # mau train thong nhat 4 bo (lib/utils/fusekin_sample.py)
+  return_clean_2d: True    # them targets['joint_img_clean'] = GT 2D truoc PoseFix (khong dung voi target mesh)
+  fix_crowdpose_flip: True   # sua bug cap lat CrowdPose (§68b), nhu §73
+  dense2d_vertex_file: 'config/dense48_fps.json'   # 48 dinh mesh co dinh -> targets dense_img, meta dense_trunc
+
+TRAIN:
+  print_freq: 20
+  batch_size: 64
+  shuffle: True
+  dataset_ratio: [0.25, 0.25, 0.25, 0.25]   # Human36M, MuCo, MSCOCO, CrowdPose
+  samples_per_epoch: 64000                   # 1000 iter / epoch voi batch 64
+  end_epoch: 20
+  lr: 0.001                    # head (deconv / heat_fuse / unc); backbone x REFINE2D.bb_lr_scale
+  lr_step: [15, 18]
+  lr_factor: 0.1
+
+TEST:
+  batch_size: 64
+  shuffle: False
+
+REFINE2D:
+  backbone_pretrained: 'spin'
+  target: 'mesh'
+  num_dense: 48
+  init_ckpt: ''             # train tu dau
+  bb_lr_scale: 0.1
+  bb_bn_eval: True
+  heat_sigma: 2.0
+  deconv_ch: 256
+  w_coord: 1.0
+  w_heat: 0.1
+  w_nll: 0.1
+  input_drop_prob: 0.1
+  input_corrupt_prob: 0.3   # (moi, doi duy nhat) lam hong 2D dau vao co chu dich
+  weight_decay: 0.0001
+  eval_sets: ['3dpw', '3dpw-pc', '3dpw-crowd']
+  eval_max_samples: 3000
+  far_ratio: 0.2
