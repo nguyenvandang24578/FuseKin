@@ -369,6 +369,10 @@ cfg.MODEL.v11_e2e = False
 #   cung bo loss voi v11. Uu tien hon v11_e2e trong models.ARTS.get_model. Mac dinh TAT.
 cfg.MODEL.sf_e2e = False
 cfg.MODEL.sf_gcn_rounds = 2          # so vong truyen tin cua GCN cay xuong o GD1
+# [sf_kinr] (2026-12-07, nguoi dung duyet; experiment.md §80, §76b nang cap 1 + 2). Mac dinh TAT = SF §76.
+cfg.MODEL.sf_gcn_mode = 'plain'      # 'kin_attn': GCN GD1 = attention co huong (bias loai canh + log w3d gui) + quet goc -> ngon
+cfg.MODEL.sf_layer_rr = False        # True: cham lai r3D moi tang GD2 (sau fusion) -> cong HyperGCN + j3d += (1 - r) * delta
+cfg.MODEL.sf_rr_layer_w = 0.0        # he so loss nhan r3D moi tang: exp(-||j3d dau vao tang - GT|| / v10_rr_tau3d), chi mocap
 cfg.MODEL.v11_dim = 256
 cfg.MODEL.v11_enc_layers = 3
 cfg.MODEL.v11_dec_layers = 4

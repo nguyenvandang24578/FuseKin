@@ -431,6 +431,30 @@ def _v10_jre_loss(model_output, gt_pose_input, valid_joint, targets, meta):
     return loss, stats
 
 
+def _sf_rr_layer_loss(model_output, gt_pose_input, valid_joint):
+    """[sf_layer_rr] (2026-12-07, §80) Giam sat r3D cham lai moi tang GD2 cua SF:
+      nhan r* = exp(-||j3d dau vao tang - GT_3D||_2 / v10_rr_tau3d), cung dang voi r3D cua _v10_jre_loss;
+      valid_joint da loc mocap (sup3d_mocap_only). Tra (loss, stats)."""
+    pred = model_output['sf_rr_layers'].float()                                         # (B, L, 17)
+    tau3 = float(cfg.MODEL.get('v10_rr_tau3d', 0.08))
+    with torch.no_grad():
+        e = torch.norm(model_output['sf_rr_j3d_in'].float() - gt_pose_input.float()[:, None], dim=-1)   # (B, L, 17)
+        t = torch.exp(-e / tau3)
+        v = valid_joint.float().reshape(pred.shape[0], 1, -1).expand_as(pred)
+    l = F.smooth_l1_loss(pred, t, reduction='none', beta=0.05)
+    loss = (l * v).sum() / v.sum().clamp_min(1.0)
+    stats = {'sf_rr': float(loss)}
+    with torch.no_grad():
+        for li in range(pred.shape[1]):
+            stats[f'sf_r{li}'] = float(pred[:, li].mean())
+        m = v[:, -1] > 0
+        if int(m.sum()) > 1:
+            a, b = pred[:, -1][m], t[:, -1][m]
+            stats['sf_r_corr'] = float(((a - a.mean()) * (b - b.mean())).mean()
+                                       / (a.std(unbiased=False) * b.std(unbiased=False) + 1e-8))
+    return loss, stats
+
+
 def _v9_gate_loss(model_output, gt_pose_input, valid_joint):
     """[H2 v9_gate] (2026-11-17, PLAN_H1H2.md muc 6): BCE giua cong g (B, 17) va nhan mem g* (detach).
     g* = e_s~^2 / (e_s~^2 + e_l~^2): e_s = loi j3d_s (ctx_3d), e_l = loi lifter, MOI KHOP j chuan hoa bang trung binh
@@ -1189,6 +1213,12 @@ class Student_Trainer:
             if 'v10_jre_pred' in model_output:
                 jre_loss, jre_stats = _v10_jre_loss(model_output, gt_pose_input, valid_joint, targets, meta)
                 loss = loss + float(cfg.MODEL.get('v10_rr_loss_w', 0.2)) * jre_loss
+            # [sf_layer_rr] (§80) giam sat r3D cham lai moi tang GD2
+            sf_stats = {}
+            sf_rr_w = float(cfg.MODEL.get('sf_rr_layer_w', 0.0))
+            if sf_rr_w > 0.0 and 'sf_rr_layers' in model_output:
+                sf_rr_loss, sf_stats = _sf_rr_layer_loss(model_output, gt_pose_input, valid_joint)
+                loss = loss + sf_rr_w * sf_rr_loss
             # [V11.2] Loss tu nhat quan khung xuong - mesh (J_h36m @ Mesh vs ctx_3d.detach()) & dieu hoa phan du 6D
             v11_stats = {}
             cons_w = float(cfg.MODEL.get('v11_consist_w', 0.0))
@@ -1279,6 +1309,7 @@ class Student_Trainer:
                 **gate_stats,
                 **vis_stats,
                 **jre_stats,
+                **sf_stats,
                 **v11_stats,
             }
             if self.kd_joint_relation:
