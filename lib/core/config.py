@@ -373,6 +373,13 @@ cfg.MODEL.sf_gcn_rounds = 2          # so vong truyen tin cua GCN cay xuong o GD
 cfg.MODEL.sf_gcn_mode = 'plain'      # 'kin_attn': GCN GD1 = attention co huong (bias loai canh + log w3d gui) + quet goc -> ngon
 cfg.MODEL.sf_layer_rr = False        # True: cham lai r3D moi tang GD2 (sau fusion) -> cong HyperGCN + j3d += (1 - r) * delta
 cfg.MODEL.sf_rr_layer_w = 0.0        # he so loss nhan r3D moi tang: exp(-||j3d dau vao tang - GT|| / v10_rr_tau3d), chi mocap
+# [sf2_e2e / hvf_e2e] (2026-12-08, nguoi dung duyet; experiment.md §81 / §82; lib/models/fusekin_sf2.py). Mac dinh TAT.
+#   sf2_e2e: mo hinh 1 = GD1 SkeletonFirst (sf_gcn_mode) + fusion CHI khop <-> anh (bo smpl_tok) + Head G.
+#   hvf_e2e: mo hinh 2 = chon gia thuyet theo chuoi chi bang anh + fusion nhu tren + Head G. Uu tien hon sf2 / sf.
+cfg.MODEL.sf2_e2e = False
+cfg.MODEL.hvf_e2e = False
+cfg.MODEL.sf2_fused_cam = False    # (chi mo hinh 1) fused' kieu CAU -> sua nho camera dang dong (khoi tao 0)
+cfg.MODEL.sf2_fix_iters = 0        # Head G: so vong sua theo sai lech J_mesh - j3d (moi vong 1 lan SMPL)
 cfg.MODEL.v11_dim = 256
 cfg.MODEL.v11_enc_layers = 3
 cfg.MODEL.v11_dec_layers = 4

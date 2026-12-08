@@ -204,6 +204,12 @@ class ARTS(nn.Module):
 
 
 def get_model(num_joint, embed_dim, depth=None):
+    if cfg.MODEL.get('hvf_e2e', False):                # (2026-12-08) mo hinh 2 HVF: chon gia thuyet theo chuoi chi + Head G
+        from models.fusekin_sf2 import SF2Net
+        return SF2Net('hvf')
+    if cfg.MODEL.get('sf2_e2e', False):                # (2026-12-08) mo hinh 1 SF-K: SF + fusion chi khop<->anh + Head G
+        from models.fusekin_sf2 import SF2Net
+        return SF2Net('sf2')
     if cfg.MODEL.get('sf_e2e', False):                 # FuseKin Skeleton-First (2026-12-06), uu tien hon v11_e2e
         from models.fusekin_sf import SFNet
         return SFNet()
