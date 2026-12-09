@@ -273,10 +273,12 @@ class SkeletonFirst(nn.Module):
 class DecLayer2(DecLayer):
     """DecLayer v11 (cung tham so) nhung tach position: qpos_sa cho self-attn, qpos_ca cho cross-attn."""
 
-    def forward(self, tgt, qpos_sa, qpos_ca, mem, mpos):
+    def forward(self, tgt, qpos_sa, qpos_ca, mem, mpos, ca_mask=None):
+        """ca_mask (B * nhead, Nq, Nk) so thuc | None: cong vao diem cross-attn truoc softmax (sf_dist_bias)."""
         q = k = tgt + qpos_sa
         tgt = self.n1(tgt + self.d1(self.sa(q, k, tgt, need_weights=False)[0]))
-        tgt = self.n2(tgt + self.d2(self.ca(tgt + qpos_ca, mem + mpos, mem, need_weights=False)[0]))
+        tgt = self.n2(tgt + self.d2(self.ca(tgt + qpos_ca, mem + mpos, mem, attn_mask=ca_mask,
+                                            need_weights=False)[0]))
         tgt = self.n3(tgt + self.d3(self.l2(self.d0(F.relu(self.l1(tgt))))))
         return tgt
 
@@ -284,22 +286,61 @@ class DecLayer2(DecLayer):
 class SFFusionBlock(nn.Module):
     """5a: [3 SMPL | 17 khop] self-attn (qpos_3d) -> cross-attn doc [64 o F8 | 17 diem F16] (qpos_2d) -> F8 doc nguoc khop."""
 
-    def __init__(self, dim, num_heads=8, use_bi_attn=True):
+    def __init__(self, dim, num_heads=8, use_bi_attn=True, dist_bias=False, smpl_in_fusion=True):
         super().__init__()
         self.use_bi_attn = bool(use_bi_attn)
+        self.num_heads = int(num_heads)
+        self.dist_bias = bool(dist_bias)
+        self.smpl_in_fusion = bool(smpl_in_fusion)
         self.joint_from_img = DecLayer2(dim, nhead=num_heads)
         self.joint_norm = nn.LayerNorm(dim)
         if self.use_bi_attn:
             self.img_from_joint = CrossAttnBlock(dim, num_heads=num_heads, mlp_ratio=2.0, layer_scale=1e-2)
+        if self.dist_bias:
+            # (sf_dist_bias, §86) sigma rieng moi head, khoi tao rai 0.2 .. 1.0 (don vi toa do crop [-1, 1]):
+            # head sigma nho doc cuc bo quanh khop, head sigma lon van nhin toan than
+            self.log_sigma = nn.Parameter(torch.log(torch.linspace(0.2, 1.0, self.num_heads)))
 
-    def forward(self, smpl_tok, joint_tok, smpl_pos, qpos_3d, qpos_2d, mem2d, mpos2d, sample_feat, sample_pos):
-        tgt = torch.cat([smpl_tok, joint_tok], dim=1)
-        q_sa = torch.cat([smpl_pos, qpos_3d], dim=1)
-        q_ca = torch.cat([smpl_pos, qpos_2d], dim=1)
+    def dist_mask(self, xy, h, w, n_skip, dtype):
+        """Thien lech khoang cach cho cross-attn: hang khop j, cot = [h*w tam o F8 | 17 diem F16 (= xy)]:
+        bias = -||xy_j - vi tri cot||^2 / (2 sigma_head^2); n_skip hang dau (smpl_tok) = 0 (doc toan cuc).
+        Thu tu o F8 = flatten(2) cua (h, w) (hang truoc) nhu mem2d / mpos2d. Tra (B * nhead, n_skip + 17, h*w + 17)."""
+        B = xy.shape[0]
+        dev = xy.device
+        cy = (torch.arange(h, device=dev, dtype=torch.float32) + 0.5) / h * 2.0 - 1.0
+        cx = (torch.arange(w, device=dev, dtype=torch.float32) + 0.5) / w * 2.0 - 1.0
+        gy, gx = torch.meshgrid(cy, cx, indexing='ij')
+        cells = torch.stack([gx, gy], dim=-1).reshape(1, h * w, 2).expand(B, -1, -1)  # (B, h*w, 2) = (x, y)
+        p = xy.detach().float()                                                       # (B, 17, 2) diem chieu khop
+        keys = torch.cat([cells, p], dim=1)                                           # (B, h*w + 17, 2)
+        d2 = ((p[:, :, None] - keys[:, None]) ** 2).sum(-1)                           # (B, 17, Nk)
+        sig2 = torch.exp(2.0 * self.log_sigma.float()).clamp_min(0.05 ** 2)           # (H,)
+        bias = -d2[:, None] / (2.0 * sig2[None, :, None, None])                       # (B, H, 17, Nk)
+        if n_skip:
+            bias = torch.cat([bias.new_zeros(B, self.num_heads, n_skip, bias.shape[-1]), bias], dim=2)
+        return bias.reshape(B * self.num_heads, bias.shape[2], bias.shape[3]).to(dtype)
+
+    def forward(self, smpl_tok, joint_tok, smpl_pos, qpos_3d, qpos_2d, mem2d, mpos2d, sample_feat, sample_pos,
+                xy=None, hw=None):
         mem = torch.cat([mem2d, sample_feat], dim=1)
         mpos = torch.cat([mpos2d, sample_pos], dim=1)
-        tgt = self.joint_norm(self.joint_from_img(tgt, q_sa, q_ca, mem, mpos))
-        smpl_tok, joint_tok = tgt[:, :N_SMPL_TOK], tgt[:, N_SMPL_TOK:]
+        if self.smpl_in_fusion:
+            tgt = torch.cat([smpl_tok, joint_tok], dim=1)
+            q_sa = torch.cat([smpl_pos, qpos_3d], dim=1)
+            q_ca = torch.cat([smpl_pos, qpos_2d], dim=1)
+        else:
+            # (sf_no_smpl_fusion, §86) fusion CHI khop <-> anh; smpl_tok giu nguyen (query hang so cho head)
+            tgt, q_sa, q_ca = joint_tok, qpos_3d, qpos_2d
+        n_skip = N_SMPL_TOK if self.smpl_in_fusion else 0
+        ca_mask = None
+        if self.dist_bias:
+            assert xy is not None and hw is not None, 'sf_dist_bias can xy (B, 17, 2) va (h, w) cua F8'
+            ca_mask = self.dist_mask(xy, hw[0], hw[1], n_skip, tgt.dtype)
+        tgt = self.joint_norm(self.joint_from_img(tgt, q_sa, q_ca, mem, mpos, ca_mask=ca_mask))
+        if self.smpl_in_fusion:
+            smpl_tok, joint_tok = tgt[:, :N_SMPL_TOK], tgt[:, N_SMPL_TOK:]
+        else:
+            joint_tok = tgt
         if self.use_bi_attn:
             mem2d = self.img_from_joint(mem2d, mpos2d, joint_tok, qpos_2d)          # key pos = qpos_2d
         return smpl_tok, joint_tok, mem2d
@@ -505,7 +546,7 @@ class SFHead(nn.Module):
     def __init__(self, dim=256, n_enc=3, n_dec=4, img_ch=2048, f16_ch=1024, vposer_ckpt='',
                  use_cam_bbox=True, proj_grad=True, use_bi_attn=True,
                  drop3d_sample=0.2, drop3d_joint=0.1, rr_corrupt_prob=0.3, n_gcn=2,
-                 gcn_mode='plain', layer_rr=False):
+                 gcn_mode='plain', layer_rr=False, dist_bias=False, smpl_in_fusion=True):
         super().__init__()
         self.dim = int(dim)
         self.layer_rr = bool(layer_rr)
@@ -526,7 +567,8 @@ class SFHead(nn.Module):
         self.smpl_qpos = nn.Embedding(N_SMPL_TOK, dim)
         self.joint_qpos = nn.Embedding(N_JOINT, dim)
         self.pos3d_mlp = nn.Sequential(nn.Linear(3, dim), nn.GELU(), nn.Linear(dim, dim))
-        self.fusion_blocks = nn.ModuleList([SFFusionBlock(dim, use_bi_attn=use_bi_attn) for _ in range(self.n_dec)])
+        self.fusion_blocks = nn.ModuleList([SFFusionBlock(dim, use_bi_attn=use_bi_attn, dist_bias=dist_bias,
+                                                          smpl_in_fusion=smpl_in_fusion) for _ in range(self.n_dec)])
         self.refine_steps = nn.ModuleList([SFRefineStep(dim, layer_rr=layer_rr) for _ in range(self.n_dec)])
 
         self.head = PhysOrderHead(dim, vposer_ckpt=vposer_ckpt)
@@ -586,7 +628,8 @@ class SFHead(nn.Module):
             sample_feat, sample_pos = self.f16_sampler(f16_feat, (xy + 1.0) * 0.5)  # F16 tai chieu_2D(j3d)
             qpos_2d = sine_pos_pts(xy, D, h, w).to(joint_tok.dtype)
             smpl_tok, joint_tok, mem2d = self.fusion_blocks[i](
-                smpl_tok, joint_tok, smpl_pos, self.qpos3d(j3d), qpos_2d, mem2d, mpos2d, sample_feat, sample_pos)
+                smpl_tok, joint_tok, smpl_pos, self.qpos3d(j3d), qpos_2d, mem2d, mpos2d, sample_feat, sample_pos,
+                xy=xy, hw=(h, w))
             j3d_in = j3d
             joint_tok, body_tok, j3d, r_new = self.refine_steps[i](joint_tok, j3d, r_cur)
             if r_new is not None:
@@ -689,10 +732,13 @@ class SFNet(nn.Module):
             n_gcn=int(cfg.MODEL.get('sf_gcn_rounds', 2)),
             gcn_mode=str(cfg.MODEL.get('sf_gcn_mode', 'plain')),
             layer_rr=bool(cfg.MODEL.get('sf_layer_rr', False)),
+            dist_bias=bool(cfg.MODEL.get('sf_dist_bias', False)),
+            smpl_in_fusion=not bool(cfg.MODEL.get('sf_no_smpl_fusion', False)),
         )
         n_par = sum(p.numel() for p in self.smpl_model.parameters() if p.requires_grad) / 1e6
         print(f'===> FuseKin SF (Skeleton-First): dim {cfg.MODEL.v11_dim} | dec {cfg.MODEL.v11_dec_layers} | '
               f'gcn {cfg.MODEL.get("sf_gcn_mode", "plain")}/{cfg.MODEL.get("sf_gcn_rounds", 2)} | '
-              f'layer_rr {cfg.MODEL.get("sf_layer_rr", False)} | bi_attn {cfg.MODEL.get("v11_bi_attn", False)} | '
+              f'layer_rr {cfg.MODEL.get("sf_layer_rr", False)} | dist_bias {cfg.MODEL.get("sf_dist_bias", False)} | '
+              f'no_smpl_fusion {cfg.MODEL.get("sf_no_smpl_fusion", False)} | bi_attn {cfg.MODEL.get("v11_bi_attn", False)} | '
               f'corrupt_p {cfg.MODEL.get("v11_rr_corrupt_prob", 0.3)} | drop3d ({self.drop3d_sample}, '
               f'{cfg.MODEL.get("v11_drop3d_joint", 0.1)}) | head train {n_par:.2f}M | lifter {cfg.MODEL.imglift_checkpoint}')

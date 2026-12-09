@@ -111,13 +111,14 @@ def static_report(sm):
 # Tinh lai ben trong cac khoi tu dau vao bat duoc
 # ---------------------------------------------------------------------------------------------------------
 @torch.no_grad()
-def dec_inside(layer, tgt, q_sa, q_ca, mem, mpos):
-    """DecLayer2 (post-norm, eval): tra trong so self-attn (B, N, N), cross-attn (B, N, M) va ty le do lon."""
+def dec_inside(layer, tgt, q_sa, q_ca, mem, mpos, ca_mask=None, ns=NS):
+    """DecLayer2 (post-norm, eval): tra trong so self-attn (B, N, N), cross-attn (B, N, M) va ty le do lon.
+    ca_mask: mat na thien lech khoang cach (sf_dist_bias) neu co; ns = so smpl_tok dung truoc khop (0 neu bo)."""
     q = tgt + q_sa
     sa_out, sa_w = layer.sa(q, q, tgt, need_weights=True, average_attn_weights=True)
     t1 = layer.n1(tgt + sa_out)
-    ca_out, ca_w = layer.ca(t1 + q_ca, mem + mpos, mem, need_weights=True, average_attn_weights=True)
-    j = slice(NS, None)
+    ca_out, ca_w = layer.ca(t1 + q_ca, mem + mpos, mem, attn_mask=ca_mask, need_weights=True, average_attn_weights=True)
+    j = slice(ns, None)
     return sa_w, ca_w, nrm(sa_out[:, j]) / nrm(tgt[:, j]), nrm(ca_out[:, j]) / nrm(t1[:, j])
 
 
@@ -214,7 +215,8 @@ def add_hooks(sm, cap):
           sm.stage1.register_forward_hook(lambda m, a, o: cap['s1'].append(o[2])),
           sm.head.register_forward_pre_hook(lambda m, a: cap['head'].append(tuple(x for x in a)))]
     for blk, st in zip(sm.fusion_blocks, sm.refine_steps):
-        hs.append(blk.joint_from_img.register_forward_pre_hook(lambda m, a: cap['dec'].append(a)))
+        hs.append(blk.joint_from_img.register_forward_pre_hook(
+            lambda m, a, kw: cap['dec'].append((a, kw.get('ca_mask'))), with_kwargs=True))
         if getattr(blk, 'use_bi_attn', False):
             hs.append(blk.img_from_joint.register_forward_pre_hook(lambda m, a: cap['bi'].append(a)))
         hs.append(st.hyper_gcn.register_forward_pre_hook(
@@ -274,12 +276,15 @@ def run_set(name, model, dev):
 
             ca_all, xy_all = [], []
             for i in range(L):
-                sa_w, ca_w, rsa, rca = dec_inside(sm.fusion_blocks[i].joint_from_img, *cap['dec'][i])
-                cj = ca_w[:, NS:]                                                        # (B, 17, 64 + 17)
+                ns = NS if getattr(sm.fusion_blocks[i], 'smpl_in_fusion', True) else 0
+                d_args, d_mask = cap['dec'][i]
+                sa_w, ca_w, rsa, rca = dec_inside(sm.fusion_blocks[i].joint_from_img, *d_args, ca_mask=d_mask, ns=ns)
+                cj = ca_w[:, ns:]                                                        # (B, 17, 64 + 17)
                 M8 = cj.shape[-1] - 17
                 S[f'L{i}.fus_sa_ratio'].append(rsa)
                 S[f'L{i}.fus_ca_ratio'].append(rca)
-                S[f'L{i}.khop_nghe_smpl_tok'].append(float(sa_w[:, NS:, :NS].sum(-1).mean()))
+                if ns:
+                    S[f'L{i}.khop_nghe_smpl_tok'].append(float(sa_w[:, ns:, :ns].sum(-1).mean()))
                 S[f'L{i}.ca_vao_F16'].append(float(cj[..., M8:].sum(-1).mean()))
                 own = cj[:, torch.arange(17), M8 + torch.arange(17)]
                 S[f'L{i}.ca_vao_F16_cua_minh'].append(float(own.mean()))

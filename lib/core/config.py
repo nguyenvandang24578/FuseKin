@@ -373,6 +373,9 @@ cfg.MODEL.sf_gcn_rounds = 2          # so vong truyen tin cua GCN cay xuong o GD
 cfg.MODEL.sf_gcn_mode = 'plain'      # 'kin_attn': GCN GD1 = attention co huong (bias loai canh + log w3d gui) + quet goc -> ngon
 cfg.MODEL.sf_layer_rr = False        # True: cham lai r3D moi tang GD2 (sau fusion) -> cong HyperGCN + j3d += (1 - r) * delta
 cfg.MODEL.sf_rr_layer_w = 0.0        # he so loss nhan r3D moi tang: exp(-||j3d dau vao tang - GT|| / v10_rr_tau3d), chi mocap
+# [sf_dist_bias / sf_no_smpl_fusion] (2026-12-09, nguoi dung duyet; experiment.md §86, tu chan doan §85). Mac dinh TAT.
+cfg.MODEL.sf_dist_bias = False       # cross-attn khop <- anh: cong -||xy_khop - vi tri o||^2 / (2 sigma_head^2) (sigma hoc duoc)
+cfg.MODEL.sf_no_smpl_fusion = False  # bo 3 smpl_tok khoi fusion (chi khop <-> anh); head dung smpl_tok hang so lam query
 # [sf2_e2e / hvf_e2e] (2026-12-08, nguoi dung duyet; experiment.md §81 / §82; lib/models/fusekin_sf2.py). Mac dinh TAT.
 #   sf2_e2e: mo hinh 1 = GD1 SkeletonFirst (sf_gcn_mode) + fusion CHI khop <-> anh (bo smpl_tok) + Head G.
 #   hvf_e2e: mo hinh 2 = chon gia thuyet theo chuoi chi bang anh + fusion nhu tren + Head G. Uu tien hon sf2 / sf.
