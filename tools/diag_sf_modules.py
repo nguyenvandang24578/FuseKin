@@ -1,0 +1,405 @@
+"""
+tools/diag_sf_modules.py (2026-12-09, nguoi dung duyet) -- Soi checkpoint FuseKin SF (lib/models/fusekin_sf.py) xem tung khoi
+co lam viec hay bi khoi khac che. KHONG sua code mo hinh: dung hook bat dau vao roi tinh lai ben trong tool.
+  A. Tham so tinh: layer-scale (gamma1 / gamma2) HyperGCN, bi-attn, head; sigmoid(alpha_dyn); do lon lop cuoi cac head delta.
+     (Gia tri khoi tao de so: HyperGCN gamma 1e-3, CrossAttnBlock 1e-2, delta head std 1e-3, geom_feedback 0.)
+  B. Thong ke dong tren max_samples mau moi tap:
+     GD1  : |j3d_init - lift| (mm), Spearman(r3D, loi lift), MPJPE17 lift / j3d_init / tung tang.
+     Fusion (moi tang): ty le ||self-attn|| / ||token||, ||cross-attn|| / ||token||; khop nghe smpl_tok bao nhieu (self-attn);
+           cross-attn: phan chu y vao 17 diem F16 (so voi 64 o F8), vao diem F16 cua CHINH khop, entropy chuan hoa;
+           bi-attn: ||gamma1 * attn|| / ||mem2d||.
+     HyperGCN (moi tang): do lon 4 nhanh (xuong, bo phan, chuoi chi, doi xung), cong g TB, w_dyn,
+           ||gamma1 * merged|| / ||token||, ||gamma2 * ffn|| / ||token||.
+     Head : do lon tung thanh phan cong vao root / vposer_z / beta / cam (truoc va SAU lop Linear ra),
+           pose_read chu y vao 17 joint_tok so voi 64 o mem2d.
+  C. Anh: ban do cross-attn tang cuoi cua 4 khop (co tay T / P, co chan T / P) chong len anh, nhom ngau nhien / ctx dung
+     nhieu nhat / ctx sai nhieu nhat. O F8 8x8 = mau nen; cham = 17 diem F16 (kich thuoc ~ trong so, do = diem cua chinh
+     khop); x trang = GT 2D cua khop.
+Chay (tu goc repo, can matplotlib):
+  python tools/diag_sf_modules.py --cfg config/train_sf_jotrsup_fix_clean5_128k.yml \
+    --ckpt experiment/sf_jotrsup_fix_clean5_128k/checkpoint/last.pth.tar --sets 3dpw,3dpw-crowd --gpu 0
+Ket qua: <out_dir>/static.txt, report.txt, stats.json, <set>_attn_{random,best,worst}.jpg
+"""
+import os, sys
+sys.path.append('./lib')
+sys.path.append('./')
+sys.path.append('./main')
+os.environ["OMP_NUM_THREADS"] = "1"
+import argparse
+import json
+from collections import defaultdict
+
+parser = argparse.ArgumentParser(description='Chan doan khoi FuseKin SF')
+parser.add_argument('--cfg', type=str, required=True)
+parser.add_argument('--ckpt', type=str, required=True)
+parser.add_argument('--sets', type=str, default='3dpw,3dpw-crowd')
+parser.add_argument('--ocpc_mode', type=str, default='test', choices=['all', 'test'])
+parser.add_argument('--max_samples', type=int, default=600)
+parser.add_argument('--num', type=int, default=4, help='so mau moi nhom anh (ngau nhien / dung / sai)')
+parser.add_argument('--batch_size', type=int, default=32)
+parser.add_argument('--seed', type=int, default=0)
+parser.add_argument('--out_dir', type=str, default='output/diag_sf')
+parser.add_argument('--gpu', type=str, default='0')
+args = parser.parse_args()
+os.environ['CUDA_VISIBLE_DEVICES'] = args.gpu
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+from torch.utils.data import DataLoader, Subset
+import matplotlib
+matplotlib.use('Agg')
+import matplotlib.pyplot as plt
+
+from core.config import cfg, update_config
+update_config(args.cfg)
+cfg.DATASET.pw3d_test_gt2d = True          # tra GT 2D mesh de ve (khong doi dau vao)
+assert cfg.MODEL.get('sf_e2e', False), 'tool nay chi cho FuseKin SF (MODEL.sf_e2e True)'
+
+import __init_path  # noqa: F401
+from utils.jotr_dataset import get_test_dataset
+from models.ARTS import get_model
+
+JN = ('Pelvis', 'RHip', 'RKnee', 'RAnkle', 'LHip', 'LKnee', 'LAnkle', 'Torso', 'Neck', 'Nose', 'Head',
+      'LShoul', 'LElbow', 'LWrist', 'RShoul', 'RElbow', 'RWrist')
+VIS_J = (13, 16, 6, 3)                     # co tay T, co tay P, co chan T, co chan P
+NS = 3                                     # so smpl_tok dung truoc 17 khop trong fusion
+LOG = []
+
+
+def log(s=''):
+    print(s)
+    LOG.append(s)
+
+
+def nrm(x):
+    """Chuan L2 theo chieu cuoi, TB tren moi phan tu con lai -> float."""
+    return float(torch.norm(x.float(), dim=-1).mean())
+
+
+def spearman(a, b):
+    a, b = np.asarray(a).ravel(), np.asarray(b).ravel()
+    ra, rb = np.argsort(np.argsort(a)).astype(np.float64), np.argsort(np.argsort(b)).astype(np.float64)
+    return float(np.corrcoef(ra, rb)[0, 1])
+
+
+# ---------------------------------------------------------------------------------------------------------
+# A. Tham so tinh
+# ---------------------------------------------------------------------------------------------------------
+def static_report(sm):
+    log('=== A. THAM SO TINH (khoi tao de so: HyperGCN gamma 1e-3 | CrossAttnBlock gamma 1e-2 | delta std 1e-3 | geom 0) ===')
+    s1 = sm.stage1
+    log(f'GD1 delta_init[-1].weight |W|F = {float(s1.delta_init[-1].weight.norm()):.4f} '
+        f'(khoi tao ~ {1e-3 * (s1.delta_init[-1].weight.numel() ** 0.5):.4f})')
+    for i, (blk, st) in enumerate(zip(sm.fusion_blocks, sm.refine_steps)):
+        hg = st.hyper_gcn
+        line = (f'tang {i}: HGCN gamma1 {float(hg.gamma1.abs().mean()):.4f} gamma2 {float(hg.gamma2.abs().mean()):.4f} | '
+                f'w_dyn {float(torch.sigmoid(hg.alpha_dyn)):.3f} | delta_3d |W|F {float(st.delta_3d_head[-1].weight.norm()):.4f} | '
+                f'geom_fb |W|F {float(st.geom_feedback[-1].weight.norm()):.4f}')
+        if getattr(blk, 'use_bi_attn', False):
+            b = blk.img_from_joint
+            line += f' | bi-attn gamma1 {float(b.gamma1.abs().mean()):.4f} gamma2 {float(b.gamma2.abs().mean()):.4f}'
+        log(line)
+    hd = sm.head
+    for nm in ('pose_read', 'shape_read', 'cam_read'):
+        b = getattr(hd, nm)
+        log(f'head {nm}: gamma1 {float(b.gamma1.abs().mean()):.4f} gamma2 {float(b.gamma2.abs().mean()):.4f}')
+    log()
+
+
+# ---------------------------------------------------------------------------------------------------------
+# Tinh lai ben trong cac khoi tu dau vao bat duoc
+# ---------------------------------------------------------------------------------------------------------
+@torch.no_grad()
+def dec_inside(layer, tgt, q_sa, q_ca, mem, mpos):
+    """DecLayer2 (post-norm, eval): tra trong so self-attn (B, N, N), cross-attn (B, N, M) va ty le do lon."""
+    q = tgt + q_sa
+    sa_out, sa_w = layer.sa(q, q, tgt, need_weights=True, average_attn_weights=True)
+    t1 = layer.n1(tgt + sa_out)
+    ca_out, ca_w = layer.ca(t1 + q_ca, mem + mpos, mem, need_weights=True, average_attn_weights=True)
+    j = slice(NS, None)
+    return sa_w, ca_w, nrm(sa_out[:, j]) / nrm(tgt[:, j]), nrm(ca_out[:, j]) / nrm(t1[:, j])
+
+
+@torch.no_grad()
+def cab_inside(blk, q_tok, q_pos, kv_tok, kv_pos):
+    """CrossAttnBlock (pre-norm + layer-scale): tra trong so (B, Nq, Nk), ||gamma1 * attn|| / ||q||."""
+    qn, kvn = blk.norm_q(q_tok), blk.norm_kv(kv_tok)
+    out, w = blk.attn(qn + q_pos, kvn + kv_pos, kvn, need_weights=True, average_attn_weights=True)
+    return w, nrm(blk.gamma1 * out) / nrm(q_tok)
+
+
+@torch.no_grad()
+def hg_inside(hg, jt, j3d, r=None):
+    """Lap lai CleanHyperGCNLayer.forward, tra do lon 4 nhanh va ty le residual."""
+    B, J, D = jt.shape
+    h = hg.norm_in(jt)
+    g = torch.sigmoid(hg.conf_gate(torch.cat([h, j3d.to(h.dtype)], dim=-1)))
+    if r is not None:
+        g = g * r.to(g.dtype)
+    g_scalar = g.mean(dim=-1, keepdim=True)
+    hgt = h * g
+    q = hg.q_bone(hgt).reshape(B, J, hg.num_heads, hg.head_dim).transpose(1, 2)
+    k = hg.k_bone(hgt).reshape(B, J, hg.num_heads, hg.head_dim).transpose(1, 2)
+    v = hg.v_bone(hgt).reshape(B, J, hg.num_heads, hg.head_dim).transpose(1, 2)
+    sc = (q @ k.transpose(-2, -1)) * (hg.head_dim ** -0.5)
+    sc = sc.masked_fill(~hg.bone_mask[None, None], float('-inf'))
+    w_dyn = torch.sigmoid(hg.alpha_dyn)
+    attn = (1.0 - w_dyn) * hg.bone_adj[None, None].to(h.dtype) + w_dyn * torch.softmax(sc, dim=-1)
+    out_bone = (attn @ v).transpose(1, 2).reshape(B, J, D)
+    wp = hg.Hp_mask[None].to(h.dtype) * (g_scalar + 1e-3)
+    part = torch.einsum('bje,bjd->bed', wp / wp.sum(1, keepdim=True).clamp_min(1e-6), hg.part_in(hgt))
+    part = part + hg.part_mlp(part)
+    out_part = torch.einsum('je,bed->bjd', hg.Hp_mask.to(h.dtype) / hg.Hp_mask.sum(-1, keepdim=True).clamp_min(1.0), part)
+    wb = hg.Hb_mask[None].to(h.dtype) * (g_scalar + 1e-3)
+    body = torch.einsum('bje,bjd->bed', wb / wb.sum(1, keepdim=True).clamp_min(1e-6), hg.body_in(hgt))
+    body = body + hg.body_mlp(body)
+    out_body = torch.einsum('je,bed->bjd', hg.Hb_mask.to(h.dtype) / hg.Hb_mask.sum(-1, keepdim=True).clamp_min(1.0), body)
+    out_sym = hg.sym_v(hgt)[:, hg.sym_idx] * hg.sym_mask.to(h.dtype)
+    boost = 1.0 + 0.5 * (1.0 - g)
+    merged = hg.fuse_out(torch.cat([out_bone, out_part * boost, out_body * boost, out_sym * boost], dim=-1))
+    jt1 = jt + hg.gamma1 * merged
+    ffn = hg.gamma2 * hg.ffn(hg.norm_ffn(jt1))
+    sym_rows = hg.sym_mask[:, 0] > 0
+    return {'bone': nrm(out_bone), 'part': nrm(out_part * boost), 'body': nrm(out_body * boost),
+            'sym': nrm((out_sym * boost)[:, sym_rows]), 'g': float(g_scalar.mean()),
+            'g_joint': g_scalar[..., 0].mean(0).cpu().numpy(), 'w_dyn': float(w_dyn),
+            'res_merged': nrm(hg.gamma1 * merged) / nrm(jt), 'res_ffn': nrm(ffn) / nrm(jt1)}
+
+
+@torch.no_grad()
+def head_inside(hd, smpl_tok, smpl_pos, joint_tok, qpos_2d, body_tok, j3d, mem2d, mpos2d, wp_feat, cam_r, cam_c):
+    """Lap lai PhysOrderHead.forward: do lon tung thanh phan (truoc / sau Linear ra) + chu y pose_read."""
+    from models.fusekin_v8 import rot6d_to_rotmat
+    B = j3d.shape[0]
+    pose_tok, shape_tok, cam_tok = smpl_tok[:, 0:1], smpl_tok[:, 1:2], smpl_tok[:, 2:3]
+    pp, sp, cp = smpl_pos[:, 0:1], smpl_pos[:, 1:2], smpl_pos[:, 2:3]
+    res = {}
+
+    def part(name, terms, lin):
+        for k, v in terms.items():
+            if not torch.is_tensor(v):
+                continue
+            res[f'{name}.{k}'] = nrm(v)
+            res[f'{name}.{k}->out'] = nrm(F.linear(v.float(), lin.weight.float()))   # dong gop vao dau ra (bo bias)
+
+    root_terms = {'pose_tok': pose_tok[:, 0], 'joint_tok_than': hd.root_readout(joint_tok[:, hd.torso_idx].flatten(1)),
+                  'j3d_than': hd.torso_to_root(j3d[:, hd.torso_idx].float().flatten(1)), 'cam_r': cam_r}
+    part('root', root_terms, hd.root_out)
+    root_6d = hd.init_root6d + hd.root_out(sum(v for v in root_terms.values() if torch.is_tensor(v)))
+    R = rot6d_to_rotmat(root_6d.float()).reshape(B, 3, 3)
+    j3d_c = torch.einsum('bji,bkj->bki', R, j3d.float())
+    bvec = j3d_c[:, hd.bone_c_idx] - j3d_c[:, hd.bone_p_idx]
+    blen = torch.norm(bvec, dim=-1, keepdim=True).clamp_min(1e-6)
+    kv = torch.cat([joint_tok, mem2d], dim=1)
+    kv_pos = torch.cat([qpos_2d, mpos2d], dim=1)
+    w_pose, _ = cab_inside(hd.pose_read, pose_tok, pp, kv, kv_pos)
+    res['pose_read.chu_y_joint_tok'] = float(w_pose[:, 0, :joint_tok.shape[1]].sum(-1).mean())
+    pose_r = hd.pose_read(pose_tok, pp, kv, kv_pos)[:, 0]
+    part('vposer_z', {'doc_anh_khop(pose_read)': pose_r, 'body_tok': hd.body_readout(body_tok.flatten(1)),
+                      'khung_xuong_chuan': hd.canon_to_vposer(torch.cat([j3d_c, bvec / blen], 1).flatten(1))},
+         hd.vposer_out)
+    part('beta', {'doc_anh(shape_read)': hd.shape_read(shape_tok, sp, mem2d, mpos2d)[:, 0],
+                  'do_dai_xuong': hd.len_to_shape(blen.squeeze(-1))}, hd.shape_out)
+    part('cam', {'doc_anh(cam_read)': hd.cam_read(cam_tok, cp, mem2d, mpos2d)[:, 0],
+                 'neo_chieu': hd.wp_to_cam(wp_feat), 'cam_c': cam_c}, hd.cam_out)
+    return res
+
+
+# ---------------------------------------------------------------------------------------------------------
+# B. Chay mot tap
+# ---------------------------------------------------------------------------------------------------------
+def add_hooks(sm, cap):
+    hs = [sm.f16_sampler.register_forward_pre_hook(lambda m, a: cap['uv'].append(a[1].detach())),
+          sm.stage1.register_forward_hook(lambda m, a, o: cap['s1'].append(o[2])),
+          sm.head.register_forward_pre_hook(lambda m, a: cap['head'].append(tuple(x for x in a)))]
+    for blk, st in zip(sm.fusion_blocks, sm.refine_steps):
+        hs.append(blk.joint_from_img.register_forward_pre_hook(lambda m, a: cap['dec'].append(a)))
+        if getattr(blk, 'use_bi_attn', False):
+            hs.append(blk.img_from_joint.register_forward_pre_hook(lambda m, a: cap['bi'].append(a)))
+        hs.append(st.hyper_gcn.register_forward_pre_hook(
+            lambda m, a, kw: cap['hg'].append((a[0], a[1], kw.get('r'))), with_kwargs=True))
+    return hs
+
+
+@torch.no_grad()
+def run_set(name, model, dev):
+    sm = model.smpl_model
+    L = sm.n_dec
+    cfg.DATASET.pw3d_ocpc_test_only = (args.ocpc_mode == 'test') and name in ('3dpw-oc', '3dpw-pc')
+    ds = get_test_dataset(name, None)
+    reg = torch.as_tensor(ds.h36m_joint_regressor, dtype=torch.float32, device=dev)
+    idx = np.arange(len(ds))
+    if args.max_samples and args.max_samples < len(ds):
+        idx = np.sort(np.random.RandomState(args.seed).choice(len(ds), args.max_samples, replace=False))
+    loader = DataLoader(Subset(ds, idx.tolist()), batch_size=args.batch_size, shuffle=False,
+                        num_workers=cfg.DATASET.workers)
+    hm = torch.tensor([cfg.output_hm_shape[2], cfg.output_hm_shape[1]], dtype=torch.float32, device=dev)
+    S = defaultdict(list)                 # thong ke vo huong (moi batch 1 gia tri)
+    A = defaultdict(list)                 # mang theo mau
+    cap = defaultdict(list)
+    hooks = add_hooks(sm, cap)
+    try:
+        for inputs, targets, meta in loader:
+            cap.clear()
+            img = inputs['img'].to(dev).float()
+            B = img.shape[0]
+            jm = inputs['joints_mask'].to(dev).float().reshape(B, 17)
+            out = model(img, inputs['joints'].to(dev).float(), is_train=False, joints_mask=jm,
+                        cam_bbox=inputs['cam_bbox'].to(dev).float())
+            gt = torch.einsum('jk,bkc->bjc', reg, targets['smpl_mesh_cam'].to(dev).float())
+            gt = gt - gt[:, 0:1]
+
+            def err(p):
+                p = p.float()
+                return torch.norm((p - p[:, 0:1]) - gt, dim=-1) * 1000                   # (B, 17) mm
+
+            lift, jinit = out['lifted_joints_3d'], out['sf_j3d_init']
+            A['err_lift'].append(err(lift).mean(1).cpu().numpy())
+            A['err_init'].append(err(jinit).mean(1).cpu().numpy())
+            A['err_layers'].append(torch.stack([err(j).mean(1) for j in out['sf_j3d_layers']], 1).cpu().numpy())
+            prev = jinit
+            dl = []
+            for j in out['sf_j3d_layers']:
+                dl.append((torch.norm(j.float() - prev.float(), dim=-1).mean(1) * 1000))
+                prev = j
+            A['delta_layers'].append(torch.stack(dl, 1).cpu().numpy())
+            A['d_init'].append((torch.norm(jinit.float() - lift.float(), dim=-1).mean(1) * 1000).cpu().numpy())
+            A['r3d'].append(cap['s1'][0]['jre_pred'][..., 0].float().cpu().numpy())
+            A['err_lift_j'].append(err(lift).cpu().numpy())
+            if 'orig_joint_img' in targets:
+                A['g2'].append((targets['orig_joint_img'].to(dev).float()[..., :2] / hm * 2 - 1).cpu().numpy())
+            else:                                                                        # khong co GT 2D: ve ngoai khung
+                A['g2'].append(np.full((B, 17, 2), -9.0, dtype=np.float32))
+
+            ca_all, xy_all = [], []
+            for i in range(L):
+                sa_w, ca_w, rsa, rca = dec_inside(sm.fusion_blocks[i].joint_from_img, *cap['dec'][i])
+                cj = ca_w[:, NS:]                                                        # (B, 17, 64 + 17)
+                M8 = cj.shape[-1] - 17
+                S[f'L{i}.fus_sa_ratio'].append(rsa)
+                S[f'L{i}.fus_ca_ratio'].append(rca)
+                S[f'L{i}.khop_nghe_smpl_tok'].append(float(sa_w[:, NS:, :NS].sum(-1).mean()))
+                S[f'L{i}.ca_vao_F16'].append(float(cj[..., M8:].sum(-1).mean()))
+                own = cj[:, torch.arange(17), M8 + torch.arange(17)]
+                S[f'L{i}.ca_vao_F16_cua_minh'].append(float(own.mean()))
+                ent = -(cj.clamp_min(1e-9) * cj.clamp_min(1e-9).log()).sum(-1) / np.log(cj.shape[-1])
+                S[f'L{i}.ca_entropy'].append(float(ent.mean()))
+                ca_all.append(cj.half().cpu())
+                xy_all.append((cap['uv'][i].float() * 2 - 1).cpu())
+                if cap['bi']:
+                    _, rbi = cab_inside(sm.fusion_blocks[i].img_from_joint, *cap['bi'][i])
+                    S[f'L{i}.bi_attn_ratio'].append(rbi)
+                jt, j3d_in, r_in = cap['hg'][i]
+                for k, v in hg_inside(sm.refine_steps[i].hyper_gcn, jt, j3d_in, r_in).items():
+                    (A if k == 'g_joint' else S)[f'L{i}.hg_{k}'].append(v if k != 'g_joint' else v[None])
+            A['ca'].append(torch.stack(ca_all, 1).numpy())                               # (B, L, 17, 81)
+            A['xy'].append(torch.stack(xy_all, 1).numpy())                               # (B, L, 17, 2)
+            for k, v in head_inside(sm.head, *cap['head'][-1]).items():
+                S[f'head.{k}'].append(v)
+    finally:
+        for hk in hooks:
+            hk.remove()
+    A = {k: np.concatenate(v) for k, v in A.items()}
+    S = {k: float(np.mean(v)) for k, v in S.items()}
+    A['ds'], A['idx'] = ds, idx
+    return A, S
+
+
+def report(name, A, S, L):
+    log(f'=== B. {name} ({len(A["idx"])} mau, MPJPE17 mm) ===')
+    el = A['err_layers'].mean(0)
+    log(f'chuoi: lift {A["err_lift"].mean():.2f} -> j3d_init {A["err_init"].mean():.2f} -> '
+        + ' -> '.join(f'L{i} {el[i]:.2f}' for i in range(L)))
+    log(f'GD1: |j3d_init - lift| TB {A["d_init"].mean():.2f} mm | Spearman(r3D, loi lift) '
+        f'{spearman(A["r3d"], A["err_lift_j"]):.3f} (am = r3D dung huong) | r3D TB {A["r3d"].mean():.3f}')
+    log('|delta j3d| moi tang (mm): ' + ' | '.join(f'L{i} {A["delta_layers"][:, i].mean():.2f}' for i in range(L)))
+    keys = ('fus_sa_ratio', 'fus_ca_ratio', 'khop_nghe_smpl_tok', 'ca_vao_F16', 'ca_vao_F16_cua_minh', 'ca_entropy',
+            'bi_attn_ratio', 'hg_bone', 'hg_part', 'hg_body', 'hg_sym', 'hg_g', 'hg_w_dyn', 'hg_res_merged', 'hg_res_ffn')
+    log(f'{"chi so":24s}' + ''.join(f'{"L" + str(i):>9s}' for i in range(L)))
+    for k in keys:
+        if f'L0.{k}' in S:
+            log(f'{k:24s}' + ''.join(f'{S[f"L{i}.{k}"]:9.3f}' for i in range(L)))
+    gj = np.concatenate([A[f'L{i}.hg_g_joint'] for i in range(L)], 0).reshape(L, -1, 17).mean(1)
+    log('cong g HyperGCN theo khop (tang cuoi): ' + ' '.join(f'{JN[j]} {gj[-1, j]:.2f}' for j in range(17)))
+    log('Head (do lon || thanh phan || va || dong gop vao dau ra ->out ||):')
+    for k in sorted(k for k in S if k.startswith('head.')):
+        log(f'   {k[5:]:45s} {S[k]:.4f}')
+    log()
+
+
+# ---------------------------------------------------------------------------------------------------------
+# C. Ban do attention
+# ---------------------------------------------------------------------------------------------------------
+def get_crop(ds, i):
+    img = ds[int(i)][0]['img']
+    img = img.numpy() if torch.is_tensor(img) else np.asarray(img)
+    return np.clip(img.transpose(1, 2, 0), 0, 1)
+
+
+def attn_figure(name, A, sel, tag, path, h8=8, w8=8):
+    n = len(sel)
+    fig, axes = plt.subplots(n, len(VIS_J), figsize=(3.2 * len(VIS_J), 3.4 * n), squeeze=False)
+    for r, k in enumerate(sel):
+        img = get_crop(A['ds'], A['idx'][k])
+        ca = A['ca'][k, -1].astype(np.float32)                                         # (17, 81) tang cuoi
+        xy = (A['xy'][k, -1] + 1) * 128.0                                             # diem doc F16 tang cuoi
+        g2 = (A['g2'][k] + 1) * 128.0
+        M8 = ca.shape[-1] - 17
+        for c, j in enumerate(VIS_J):
+            ax = axes[r, c]
+            ax.imshow(img)
+            amap = ca[j, :M8].reshape(h8, w8)
+            ax.imshow(amap / max(amap.max(), 1e-6), cmap='jet', alpha=0.45, extent=(0, 256, 256, 0),
+                      interpolation='bilinear')
+            wf = ca[j, M8:]
+            cols = ['red' if q == j else 'cyan' for q in range(17)]
+            ax.scatter(xy[:, 0], xy[:, 1], s=20 + 600 * wf, c=cols, edgecolors='black', linewidths=0.5)
+            ax.scatter(g2[j, 0], g2[j, 1], marker='x', c='white', s=40, linewidths=1.5)
+            ax.set_xlim(0, 256); ax.set_ylim(256, 0); ax.axis('off')
+            ax.set_title(f'{JN[j]} | F8 {ca[j, :M8].sum():.2f} F16 {wf.sum():.2f} (minh {wf[j]:.2f})', fontsize=7)
+        axes[r, 0].text(2, 12, f'#{A["idx"][k]} ctx {A["err_layers"][k, -1]:.0f} lift {A["err_lift"][k]:.0f} mm',
+                        color='yellow', fontsize=7)
+    fig.suptitle(f'{name} - {tag} | cross-attn tang cuoi (nen = 64 o F8, cham = 17 diem F16, do = cua chinh khop)',
+                 fontsize=9)
+    fig.tight_layout(rect=(0, 0, 1, 0.98))
+    fig.savefig(path, dpi=70)
+    plt.close(fig)
+    print('luu', path)
+
+
+def main():
+    dev = torch.device('cuda')
+    model = get_model(num_joint=17, embed_dim=cfg.MODEL.hpe_dim).to(dev)
+    ck = torch.load(args.ckpt, map_location='cpu', weights_only=False)
+    st = {(k[7:] if k.startswith('module.') else k): v for k, v in ck['model_state_dict'].items()}
+    missing, unexpected = model.load_state_dict(st, strict=False)
+    print(f'===> nap {args.ckpt} (epoch {ck.get("epoch")}) | thieu {len(missing)} | thua {len(unexpected)} key')
+    model.eval()
+    os.makedirs(args.out_dir, exist_ok=True)
+    sm = model.smpl_model
+    static_report(sm)
+    with open(os.path.join(args.out_dir, 'static.txt'), 'w', encoding='utf-8') as f:
+        f.write('\n'.join(LOG))
+    all_stats = {}
+    for name in [s.strip() for s in args.sets.split(',') if s.strip()]:
+        A, S = run_set(name, model, dev)
+        report(name, A, S, sm.n_dec)
+        S.update({'mpjpe17_lift': float(A['err_lift'].mean()), 'mpjpe17_init': float(A['err_init'].mean()),
+                  'mpjpe17_layers': A['err_layers'].mean(0).tolist()})
+        all_stats[name] = S
+        n = min(args.num, len(A['idx']))
+        e = A['err_layers'][:, -1]
+        rng = np.random.RandomState(args.seed + 1)
+        attn_figure(name, A, rng.choice(len(e), n, replace=False), 'ngau nhien', os.path.join(args.out_dir, f'{name}_attn_random.jpg'))
+        attn_figure(name, A, np.argsort(e)[:n], 'ctx dung nhieu nhat', os.path.join(args.out_dir, f'{name}_attn_best.jpg'))
+        attn_figure(name, A, np.argsort(-e)[:n], 'ctx sai nhieu nhat', os.path.join(args.out_dir, f'{name}_attn_worst.jpg'))
+    with open(os.path.join(args.out_dir, 'report.txt'), 'w', encoding='utf-8') as f:
+        f.write('\n'.join(LOG))
+    with open(os.path.join(args.out_dir, 'stats.json'), 'w', encoding='utf-8') as f:
+        json.dump({'ckpt': args.ckpt, 'args': vars(args), 'stats': all_stats}, f, indent=2, ensure_ascii=False)
+    print('===> luu', args.out_dir)
+
+
+if __name__ == '__main__':
+    main()
