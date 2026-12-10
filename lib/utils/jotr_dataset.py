@@ -93,6 +93,13 @@ class Human36M17Dataset(Dataset):
     def __getitem__(self, index):
         inputs, targets, meta = self.dataset[index]
         inputs, targets, meta = dict(inputs), dict(targets), dict(meta)
+        if cfg.MODEL.get('heatmap_30', False) and 'joints30' not in inputs:
+            # [§92 heatmap_30] 3DPW tra 2D dau vao o bo SMPL-30 (truoc khi doi H36M-17) -> dung thang lam joints30 nhu JOTR
+            raw = np.asarray(inputs['joints'], dtype=np.float32)
+            if raw.shape[0] != 30 or len(self.dataset.joints_name) != 30:
+                raise ValueError(f'heatmap_30: {type(self.dataset).__name__} khong tra 2D SMPL-30 (joints {raw.shape})')
+            inputs['joints30'] = raw[:, :2].copy()
+            inputs['joints30_mask'] = np.asarray(inputs['joints_mask'], dtype=np.float32).reshape(-1, 1).copy()
         joints = np.asarray(inputs['joints'])
         if joints.shape[0] == len(HUMAN36M_JOINTS):
             # Dataset da tra thang H36M-17 (cfg.DATASET.lift_only) -> giu nguyen
@@ -112,6 +119,14 @@ class Human36M17Dataset(Dataset):
         # Khớp không hợp lệ (mask=0) có toạ độ rác (đến ~-3.6 sau chuẩn hóa) -> đặt về 0.
         # Mask vẫn được truyền riêng làm confidence cho MotionBERT.
         inputs['joints'] = inputs['joints'] * (inputs['joints_mask'] > 0)
+        if 'joints30' in inputs:
+            # [§92 heatmap_30] khung hm -> [-1, 1] nhu inputs['joints']; khop mask 0 -> 0
+            j30 = np.asarray(inputs['joints30'], dtype=np.float32).copy()
+            m30 = np.asarray(inputs['joints30_mask'], dtype=np.float32).reshape(-1, 1)
+            j30[:, 0] = j30[:, 0] / cfg.output_hm_shape[2] * 2 - 1
+            j30[:, 1] = j30[:, 1] / cfg.output_hm_shape[1] * 2 - 1
+            inputs['joints30'] = (j30 * (m30 > 0)).astype(np.float32)
+            inputs['joints30_mask'] = m30
         for key in self.JOINT_KEYS:
             if key in targets:
                 targets[key] = self._convert_joint(targets[key])

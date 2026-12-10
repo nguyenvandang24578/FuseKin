@@ -199,6 +199,13 @@ cfg.DATASET.posefix_scale = 1.0
 # Ban PoseFix vector hoa (utils/posefix.synthesize_pose_fast): cung thu tu goi random -> giong tung bit ban goc, nhanh hon.
 # Chi bat sau khi tools/check_posefix_fast.py bao GIONG TUNG BIT.
 cfg.DATASET.posefix_fast = False
+# [2026-12-10, §92] Du lieu train Student giong JOTR (chi nhanh fusekin_unified, KHONG anh huong lifter / lift_only):
+#   mocap_joint_gt: H36M / MuCo -> khop 3D + 2D giam sat lay tu MOCAP (thay khop hoi quy tu mesh fit);
+#     MuCo doi ten khop sang H36M-17 nhu JOTR (khop thieu: valid = 0). Fit lech mocap > fitting_thr (25 mm)
+#     -> meta smpl_valid = 0: tat loss pose / shape (/ mesh), giu loss khop.
+#   keep_2d_only: MSCOCO / CrowdPose giu nguoi KHONG co SMPL fit (chi loss 2D, nhu JOTR). Chi nguon 2D gt_posefix.
+cfg.DATASET.mocap_joint_gt = False
+cfg.DATASET.keep_2d_only = False
 cfg.DATASET.jotr_data_root = os.environ.get(
     'JOTR_DATA_ROOT',
     osp.abspath(osp.join(cfg.root_dir, 'data_final')),
@@ -526,6 +533,9 @@ cfg.MODEL.v3_bb_finetune = False
 cfg.MODEL.v3_bb_lr_scale = 0.1
 cfg.MODEL.v3_bb_heatmap = False
 cfg.MODEL.v3_heatmap_sigma = 2.0
+# [2026-12-10, §92] Heatmap 2D vao backbone Student dung 30 khop SMPL (co mat / tai) nhu JOTR thay vi H36M-17.
+#   Dataset tra them inputs['joints30'], ['joints30_mask']; Refiner / lifter van dung 17 khop.
+cfg.MODEL.heatmap_30 = False
 # [B] Feature anh F16 (layer3) + F8 (layer4) lay tai khop 2D -> cong vao token khop (Linear khoi tao 0).
 cfg.MODEL.v3_joint_feat = False
 # [B'] Bias attention theo so hop tren khung xuong trong self-attn giua cac khop (BlockGCN), khoi tao 0.
@@ -593,6 +603,8 @@ cfg.TRAIN.sup2d_hand_label = False
 #                      is_3D == 1 thay vi B khi bat sup3d_mocap_only. Mac dinh False = nhu cu.
 cfg.TRAIN.sup2d_aux_hand = False
 cfg.TRAIN.sup_norm_valid = False
+# [2026-12-10, §92] Bo loss dinh mesh (mesh_loss) khoi tong loss / AWL (JOTR khong co loss nay). Van log gia tri.
+cfg.TRAIN.no_mesh_loss = False
 
 """ DiffLifter (single-frame diffusion 2D->3D, main/finetune_difflifter.py) """
 cfg.DIFFLIFT = edict()

@@ -29,7 +29,7 @@ N_SMPL30 = 30   # so khop SMPL cua utils/smpl.py (24 + mui, 2 mat, 2 tai, dinh d
 def fusekin_train_sample(ds, img, img2bb_trans, rot, do_flip, bbox, img_shape, img_path,
                          xy, mask, mesh_cam, smpl_pose, smpl_shape, proj_cam, feat_cam, use_view_rot=False,
                          xy_clean=None, is_3d=True, hand30=None, hand30_trunc=None,
-                         hand17=None, hand17_trunc=None):
+                         hand17=None, hand17_trunc=None, mocap=None, in30=None):
     """
     ds        : dataset (can h36m_joint_regressor, smpl, joints_name)
     xy, mask  : 2D Halpe (17, 2) khung output_hm_shape (da lat + affine), conf (17, 1)
@@ -43,31 +43,65 @@ def fusekin_train_sample(ds, img, img2bb_trans, rot, do_flip, bbox, img_shape, i
                 cfg.TRAIN.sup3d_mocap_only hoac sup2d_hand_label -> meta is_3D = 0. Tat ca 2 key -> is_3D = 1 nhu cu.
     hand30, hand30_trunc : (30, 2), (30, 1) nhan 2D cham tay doi ten sang SMPL-30, khung output_hm_shape
                 (cfg.TRAIN.sup2d_hand_label). None -> dien 0 (Human36M / MuCo) de gop batch.
+    mesh_cam = None (§92, cfg.DATASET.keep_2d_only): nguoi chi co nhan 2D -> moi nhan 3D / SMPL = 0, is_valid_fit = 0,
+                chi con loss 2D (hand30 / hand17). proj_cam khong dung.
+    mocap     : (§92, cfg.DATASET.mocap_joint_gt) dict nhan mocap H36M / MuCo, DA LAT, CHUA xoay aug:
+                j3d (17, 3) met, valid3d (17, 1), j2d (17, 2) khung hm, trunc2d (17, 1), smpl_valid (0 / 1: fit <= 25 mm)
+                -> thay khop 3D / 2D tinh tu mesh; smpl_valid tat loss pose / shape (/ mesh) khi fit lech.
+    in30      : (§92, cfg.MODEL.heatmap_30) (xy30 (30, 2) khung hm, mask30 (30, 1)) 2D dau vao doi ten SMPL-30 nhu JOTR.
     """
     sup_on = bool(cfg.TRAIN.get('sup3d_mocap_only', False)) or bool(cfg.TRAIN.get('sup2d_hand_label', False))
-    h36m = np.dot(ds.h36m_joint_regressor, mesh_cam).astype(np.float32)               # (17, 3) met
-    root = h36m[0:1]                                                                   # Pelvis
+    no_fit = mesh_cam is None                     # [keep_2d_only] nguoi chi co nhan 2D, khong co SMPL fit
+    joint_valid = np.ones((17, 1), dtype=np.float32)
+    smpl_valid = 0.0 if no_fit else 1.0
+    if no_fit:
+        if mocap is not None:
+            raise ValueError('mocap_joint_gt can SMPL fit (mesh_cam) de tinh smpl_valid')
+        if dense_vertex_ids() is not None or cfg.DATASET.get('debug_mesh2d', False):
+            raise ValueError('keep_2d_only chua ho tro nhan 2D day (dense2d_vertex_file / debug_mesh2d)')
+        j2d = np.zeros((17, 3), dtype=np.float32)
+        trunc = np.zeros((17, 1), dtype=np.float32)
+        joint_cam = np.zeros((17, 3), dtype=np.float32)
+        mesh = np.zeros((ds.vertex_num, 3), dtype=np.float32)
+        pose = np.zeros((72,), dtype=np.float32)
+        smpl_shape = np.zeros((10,), dtype=np.float32)
+        joint_valid = np.zeros((17, 1), dtype=np.float32)
+    else:
+        h36m = np.dot(ds.h36m_joint_regressor, mesh_cam).astype(np.float32)           # (17, 3) met
+        root = h36m[0:1]                                                               # Pelvis
 
-    # --- GT 2D: chieu khop H36M-17 cua mesh ra anh -> khung crop -> khung output_hm_shape ---
-    j2d = cam2pixel(h36m, proj_cam['focal'], proj_cam['princpt'])
-    xy1 = np.concatenate((j2d[:, :2], np.ones_like(j2d[:, :1])), 1)
-    j2d[:, :2] = np.dot(img2bb_trans, xy1.transpose(1, 0)).transpose(1, 0)[:, :2]
-    j2d[:, 0] = j2d[:, 0] / cfg.input_img_shape[1] * cfg.output_hm_shape[2]
-    j2d[:, 1] = j2d[:, 1] / cfg.input_img_shape[0] * cfg.output_hm_shape[1]
-    trunc = ((j2d[:, 0] >= 0) * (j2d[:, 0] < cfg.output_hm_shape[2]) *
-             (j2d[:, 1] >= 0) * (j2d[:, 1] < cfg.output_hm_shape[1])).reshape(-1, 1).astype(np.float32)
+        # --- GT 2D: chieu khop H36M-17 cua mesh ra anh -> khung crop -> khung output_hm_shape ---
+        j2d = cam2pixel(h36m, proj_cam['focal'], proj_cam['princpt'])
+        xy1 = np.concatenate((j2d[:, :2], np.ones_like(j2d[:, :1])), 1)
+        j2d[:, :2] = np.dot(img2bb_trans, xy1.transpose(1, 0)).transpose(1, 0)[:, :2]
+        j2d[:, 0] = j2d[:, 0] / cfg.input_img_shape[1] * cfg.output_hm_shape[2]
+        j2d[:, 1] = j2d[:, 1] / cfg.input_img_shape[0] * cfg.output_hm_shape[1]
+        trunc = ((j2d[:, 0] >= 0) * (j2d[:, 0] < cfg.output_hm_shape[2]) *
+                 (j2d[:, 1] >= 0) * (j2d[:, 1] < cfg.output_hm_shape[1])).reshape(-1, 1).astype(np.float32)
 
-    # --- 3D: root-relative -> (xoay camera ao -> camera uoc luong) -> xoay augmentation ---
-    a = np.deg2rad(-rot)
-    R = np.array([[np.cos(a), -np.sin(a), 0], [np.sin(a), np.cos(a), 0], [0, 0, 1]], dtype=np.float32)
-    if use_view_rot:
-        dx, dy, _ = cam_bbox_feat(bbox, feat_cam, img_shape, do_flip, 0.0)            # tam bbox (da lat), chua xoay aug
-        R = np.dot(R, view_rot(dx, dy))
-    joint_cam = np.dot(h36m - root, R.T).astype(np.float32)
-    mesh = np.dot(mesh_cam - root, R.T).astype(np.float32)
-    pose = np.array(smpl_pose, dtype=np.float32).reshape(-1, 3).copy()
-    root_rot, _ = cv2.Rodrigues(pose[0])
-    pose[0] = cv2.Rodrigues(np.dot(R, root_rot))[0].reshape(3)
+        # --- 3D: root-relative -> (xoay camera ao -> camera uoc luong) -> xoay augmentation ---
+        a = np.deg2rad(-rot)
+        R = np.array([[np.cos(a), -np.sin(a), 0], [np.sin(a), np.cos(a), 0], [0, 0, 1]], dtype=np.float32)
+        if use_view_rot:
+            dx, dy, _ = cam_bbox_feat(bbox, feat_cam, img_shape, do_flip, 0.0)        # tam bbox (da lat), chua xoay aug
+            R = np.dot(R, view_rot(dx, dy))
+        joint_cam = np.dot(h36m - root, R.T).astype(np.float32)
+        mesh = np.dot(mesh_cam - root, R.T).astype(np.float32)
+        pose = np.array(smpl_pose, dtype=np.float32).reshape(-1, 3).copy()
+        root_rot, _ = cv2.Rodrigues(pose[0])
+        pose[0] = cv2.Rodrigues(np.dot(R, root_rot))[0].reshape(3)
+
+        if mocap is not None:
+            # [mocap_joint_gt] nhan khop = mocap (nhu JOTR): 3D root-relative (Pelvis) roi xoay aug cung R; khop thieu
+            # (MuCo: Torso / Neck / Nose) valid = 0 -> toa do 0, khong tinh loss
+            joint_valid = np.asarray(mocap['valid3d'], dtype=np.float32).reshape(17, 1)
+            j3d = np.asarray(mocap['j3d'], dtype=np.float32).reshape(17, 3)
+            j3d = (j3d - j3d[0:1]) * joint_valid
+            joint_cam = np.dot(j3d, R.T).astype(np.float32)
+            j2d = np.zeros((17, 3), dtype=np.float32)
+            j2d[:, :2] = np.asarray(mocap['j2d'], dtype=np.float32).reshape(17, 2)
+            trunc = np.asarray(mocap['trunc2d'], dtype=np.float32).reshape(17, 1)
+            smpl_valid = float(mocap['smpl_valid'])
 
     param_valid = np.ones((ds.smpl.orig_joint_num, 3), dtype=np.float32)
     for name in NO_PARAM_JOINTS:
@@ -77,22 +111,32 @@ def fusekin_train_sample(ds, img, img2bb_trans, rot, do_flip, bbox, img_shape, i
               'joints': np.concatenate([xy, mask], axis=1).astype(np.float32),
               'joints_mask': mask.astype(np.float32),
               'cam_bbox': cam_bbox_feat(bbox, feat_cam, img_shape, do_flip, rot)}
+    if cfg.MODEL.get('heatmap_30', False):
+        # [heatmap_30] 2D dau vao SMPL-30 (khung hm) cho heatmap backbone; wrapper chuan hoa ve [-1, 1]
+        if in30 is None:
+            raise ValueError('MODEL.heatmap_30 can 2D dau vao SMPL-30 (in30) tu dataset')
+        m30 = np.asarray(in30[1], dtype=np.float32).reshape(N_SMPL30, 1)
+        inputs['joints30'] = (np.asarray(in30[0], dtype=np.float32).reshape(N_SMPL30, 2) * (m30 > 0)).astype(np.float32)
+        inputs['joints30_mask'] = m30
     targets = {'orig_joint_img': j2d.astype(np.float32), 'orig_joint_cam': joint_cam, 'fit_joint_cam': joint_cam.copy(),
                'pose_param': pose.reshape(-1), 'shape_param': np.asarray(smpl_shape, dtype=np.float32),
                'smpl_mesh_cam': mesh}
     if xy_clean is not None:
         targets['joint_img_clean'] = np.asarray(xy_clean, dtype=np.float32).reshape(17, 2)
     dense = None
-    if dense_vertex_ids() is not None:
+    if dense_vertex_ids() is not None and not no_fit:
         # Nhan 2D day (cfg.DATASET.dense2d_vertex_file): dinh mesh GT co dinh chieu vao crop, cung camera voi GT 2D
         dense = project_dense(mesh_cam, proj_cam, img2bb_trans)
         targets['dense_img'] = dense[0]
-    if cfg.DATASET.get('debug_mesh2d', False):                       # chi de ve kiem tra (vis_dense2d)
+    if cfg.DATASET.get('debug_mesh2d', False) and not no_fit:        # chi de ve kiem tra (vis_dense2d)
         targets['mesh_img'] = project_points(mesh_cam, proj_cam, img2bb_trans)[0]
     meta = {'img_path': img_path, 'img2bb_trans': img2bb_trans.astype(np.float32),
-            'orig_joint_valid': np.ones((17, 1), dtype=np.float32), 'orig_joint_trunc': trunc,
-            'fit_param_valid': param_valid.reshape(-1), 'fit_joint_trunc': np.ones((17, 1), dtype=np.float32),
-            'is_valid_fit': 1.0, 'is_3D': 0.0 if (sup_on and not is_3d) else 1.0}
+            'orig_joint_valid': joint_valid.copy(), 'orig_joint_trunc': trunc,
+            'fit_param_valid': param_valid.reshape(-1), 'fit_joint_trunc': joint_valid.copy(),
+            'is_valid_fit': 0.0 if no_fit else 1.0, 'is_3D': 0.0 if (sup_on and not is_3d) else 1.0}
+    if cfg.DATASET.get('mocap_joint_gt', False) or cfg.DATASET.get('keep_2d_only', False):
+        # [§92] 1 = nhan SMPL (pose / shape / mesh) tin duoc; 0 = fit lech mocap > 25 mm hoac khong co fit
+        meta['smpl_valid'] = smpl_valid
     if cfg.TRAIN.get('sup2d_hand_label', False):
         # [sup2d_hand_label] nhan tay SMPL-30; mau mocap (H36M / MuCo) dien 0, trunc 0 -> khong tinh loss
         if hand30 is None:

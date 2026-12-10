@@ -695,7 +695,11 @@ class SFNet(nn.Module):
         super().__init__()
         self.mode = 'v11'                # dung chung nhanh nap checkpoint V8..V12 trong base.py (khong loc key legacy)
         self.backbone = ResNetBackbone(cfg.MODEL.resnet_type)
-        self.backbone.enable_heatmap_fusion(N_JOINT)
+        # [§92 heatmap_30] heatmap vao backbone 30 khop SMPL (nhu JOTR) thay 17 khop H36M
+        self.heatmap_30 = bool(cfg.MODEL.get('heatmap_30', False))
+        if self.heatmap_30:
+            assert not bool(cfg.MODEL.get('v11_ref_heatmap', False)), 'heatmap_30 khong dung chung v11_ref_heatmap'
+        self.backbone.enable_heatmap_fusion(30 if self.heatmap_30 else N_JOINT)
         bb_src = cfg.MODEL.get('backbone_pretrained', '')
         if bb_src:
             self.backbone.load_pretrained(

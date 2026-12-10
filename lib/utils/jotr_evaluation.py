@@ -47,11 +47,16 @@ def evaluate_3dpw_subset(model, dataset, loader, device='cuda', with_lifter=Fals
                                 joints_mask=model_inputs.get('joints_mask'),
                                 cam_bbox=model_inputs.get('cam_bbox'))
             else:
+                extra = {}
+                if 'joints30' in model_inputs:                 # [§92 heatmap_30] heatmap 30 khop SMPL
+                    extra = {'joints30': model_inputs['joints30'].float(),
+                             'joints30_mask': model_inputs['joints30_mask'].float()}
                 outputs = model(
                     model_inputs['img'], model_inputs['joints'],
                     is_train=False,
                     joints_mask=model_inputs.get('joints_mask'),
                     cam_bbox=model_inputs.get('cam_bbox'),   # DiffLifter
+                    **extra,
                 )
             if post_fn is not None:
                 outputs = post_fn(outputs, model_inputs, target_mesh_tensor, dataset)

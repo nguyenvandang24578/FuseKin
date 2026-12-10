@@ -79,8 +79,16 @@ class CrowdPose(torch.utils.data.Dataset):
         self.datalist = self.load_data()
         if (cfg.DATASET.lift_only or cfg.DATASET.fusekin_unified) and self.data_split == 'train':
             if self.jotr_posefix:
-                self.datalist = keep_neuralannot('CrowdPose', self.datalist, 'neural_annot_result')
+                if cfg.DATASET.get('keep_2d_only', False) and cfg.DATASET.fusekin_unified and not cfg.DATASET.lift_only:
+                    # [§92 keep_2d_only] giu ca nguoi KHONG co SMPL fit (chi loss 2D) nhu JOTR
+                    n_fit = sum(d.get('neural_annot_result') is not None for d in self.datalist)
+                    print(f'[CrowdPose keep_2d_only] giu {len(self.datalist)} nguoi ({n_fit} co SMPL fit, '
+                          f'{len(self.datalist) - n_fit} chi co 2D)')
+                else:
+                    self.datalist = keep_neuralannot('CrowdPose', self.datalist, 'neural_annot_result')
             else:
+                if cfg.DATASET.get('keep_2d_only', False) and cfg.DATASET.fusekin_unified and not cfg.DATASET.lift_only:
+                    raise ValueError('keep_2d_only chi ho tro nguon 2D gt_posefix')
                 # Lifter / FuseKin thong nhat: chi giu nguoi co NeuralAnnot + Halpe-26 (tools/extract_halpe26_coco.py --dataset crowdpose)
                 self.datalist = load_halpe_into_datalist(self, 'CrowdPose', self.datalist, 'neural_annot_result', cfg.DATASET.jotr_data_root)
             # [fit_err_thr] bo nguoi co fit lech nhan 2D tay qua nguong (mac dinh tat)
@@ -132,6 +140,10 @@ class CrowdPose(torch.utils.data.Dataset):
         input_crowdpose_joint_img[:, 0] = input_crowdpose_joint_img[:, 0] / cfg.input_img_shape[1] * cfg.output_hm_shape[2]
         input_crowdpose_joint_img[:, 1] = input_crowdpose_joint_img[:, 1] / cfg.input_img_shape[0] * cfg.output_hm_shape[1]
 
+        if cfg.MODEL.get('heatmap_30', False):
+            # [§92] 2D dau vao (sau PoseFix) doi ten SMPL-30 nhu JOTR
+            data['_in30'] = (transform_joint_to_other_db(input_crowdpose_joint_img[:, :2], self.crowdpose_joints_name, self.joints_name),
+                             transform_joint_to_other_db(crowdpose_joint_trunc, self.crowdpose_joints_name, self.joints_name))
         xy = transform_joint_to_other_db(input_crowdpose_joint_img, self.crowdpose_joints_name, HUMAN36M_JOINTS)[:, :2]
         mask = transform_joint_to_other_db(crowdpose_joint_trunc, self.crowdpose_joints_name, HUMAN36M_JOINTS)
         out = [xy.astype(np.float32), mask.astype(np.float32)]
@@ -330,13 +342,20 @@ class CrowdPose(torch.utils.data.Dataset):
                     raise ValueError('sup2d_hand_label chi ho tro nguon 2D gt_posefix')
                 xy, mask = halpe_to_crop(data['halpe_h36m'], do_flip, img_shape, img2bb_trans, self.halpe26_conf_thr)
                 mask = gt_mask_halpe(self, data, xy, mask, do_flip, img_shape, img2bb_trans)
-            mesh, _, pose, shape = self.get_smpl_coord(na['smpl_param'], na['cam_param'], do_flip, img_shape)
+            if na is None:
+                # [§92 keep_2d_only] nguoi chi co nhan 2D: khong co mesh / pose / shape -> chi loss 2D
+                mesh = pose = shape = None
+                proj_cam = None
+            else:
+                mesh, _, pose, shape = self.get_smpl_coord(na['smpl_param'], na['cam_param'], do_flip, img_shape)
+                proj_cam = na['cam_param']
             return fusekin_train_sample(self, img, img2bb_trans, rot, do_flip, bbox, img_shape, img_path,
-                                        xy, mask, mesh, pose, shape, na['cam_param'], est_cam(img_shape),
+                                        xy, mask, mesh, pose, shape, proj_cam, est_cam(img_shape),
                                         use_view_rot=True,
                                         xy_clean=xy_clean,
                                         is_3d=False, hand30=hand30, hand30_trunc=hand30_trunc,
-                                        hand17=hand17, hand17_trunc=hand17_trunc)   # pseudo-GT
+                                        hand17=hand17, hand17_trunc=hand17_trunc,
+                                        in30=data.get('_in30'))   # pseudo-GT
 
         if self.data_split == 'train':
             # coco gt

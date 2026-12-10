@@ -253,11 +253,36 @@ class Human36M(torch.utils.data.Dataset):
         input_h36m_joint_img[self.h36m_coco_common_jidx, :2] = tmp_joint_img[self.h36m_coco_common_jidx, :2]
         input_h36m_joint_img[:, 0] = input_h36m_joint_img[:, 0] / cfg.input_img_shape[1] * cfg.output_hm_shape[2]
         input_h36m_joint_img[:, 1] = input_h36m_joint_img[:, 1] / cfg.input_img_shape[0] * cfg.output_hm_shape[1]
+        if cfg.DATASET.get('mocap_joint_gt', False):
+            # [§92] 2D mocap sach (khung hm, H36M-17, da lat) + trunc -> nhan 2D (orig_joint_img) nhu JOTR
+            data['_mocap2d'] = (h36m_joint_img[:, :2].astype(np.float32).copy(),
+                                h36m_joint_trunc.astype(np.float32).copy())
+        if cfg.MODEL.get('heatmap_30', False):
+            # [§92] 2D dau vao (sau PoseFix) doi ten SMPL-30 nhu JOTR dataloader/Human36M.py
+            data['_in30'] = (transform_joint_to_other_db(input_h36m_joint_img[:, :2], self.h36m_joints_name, self.joints_name),
+                             transform_joint_to_other_db(h36m_joint_trunc, self.h36m_joints_name, self.joints_name))
         xy = input_h36m_joint_img[:, :2].astype(np.float32)
         if return_clean:
             # GT 2D sach (khung hm, cung thu tu H36M-17 voi xy) cho Refiner 2D
             return xy, h36m_joint_trunc.astype(np.float32), h36m_joint_img[:, :2].astype(np.float32)
         return xy, h36m_joint_trunc.astype(np.float32)
+
+    def _mocap_label(self, data, mesh_mm, do_flip):
+        """[§92 mocap_joint_gt] Nhan khop mocap H36M-17 nhu JOTR dataloader/Human36M.py: 3D root-relative (met), lat
+        nhu anh (CHUA xoay aug - fusekin_train_sample xoay), 2D sach tu _jotr_posefix_input, smpl_valid = fit SMPL lech
+        mocap <= fitting_thr (25 mm, get_fitting_error cua JOTR). mesh_mm: mesh fit (mm, da lat)."""
+        if '_mocap2d' not in data:
+            raise ValueError('mocap_joint_gt chi ho tro h36m_2d_source gt_posefix')
+        j3d = (data['joint_cam'] - data['joint_cam'][self.h36m_root_joint_idx, None, :]).astype(np.float32)
+        if do_flip:
+            j3d[:, 0] = -j3d[:, 0]
+            for a, b in self.h36m_flip_pairs:
+                j3d[a], j3d[b] = j3d[b].copy(), j3d[a].copy()
+        err = self.get_fitting_error(data['joint_cam'], mesh_mm, do_flip)
+        j2d, trunc2d = data['_mocap2d']
+        valid = np.asarray(data['joint_valid'], dtype=np.float32).reshape(-1, 1)    # da lat trong _jotr_posefix_input
+        return {'j3d': j3d / 1000., 'valid3d': valid, 'j2d': j2d, 'trunc2d': trunc2d,
+                'smpl_valid': float(err <= self.fitting_thr)}
 
     def _halpe_input(self, data, do_flip, img_shape, img2bb_trans):
         """Halpe-26 (da doi H36M-17, pixel anh goc) -> 2D dau vao trong khung output_hm_shape.
@@ -386,9 +411,12 @@ class Human36M(torch.utils.data.Dataset):
             else:
                 xy, mask = self._halpe_input(data, do_flip, img_shape, img2bb_trans)
             mesh, _, pose, shape = self.get_smpl_coord(smpl_param, cam_param, do_flip, img_shape)
+            mocap = None
+            if cfg.DATASET.get('mocap_joint_gt', False):
+                mocap = self._mocap_label(data, mesh, do_flip)             # [§92] nhan khop mocap + smpl_valid
             return fusekin_train_sample(self, img, img2bb_trans, rot, do_flip, bbox, img_shape, img_path,
                                         xy, mask, mesh / 1000., pose, shape, cam_param, cam_param,
-                                        xy_clean=xy_clean)
+                                        xy_clean=xy_clean, mocap=mocap, in30=data.get('_in30'))
 
         if self.data_split != 'train':
             # Test lifter tren H36M (S9, S11, camera 4): dau vao = GT 2D SACH (giao thuc "GT 2D input"),

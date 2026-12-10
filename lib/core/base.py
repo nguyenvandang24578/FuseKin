@@ -271,6 +271,12 @@ def _smpl_hard_losses(trainer, model_output, targets, meta, gt_fit_joint_cam, fi
         sigma_nll = nll.sum() / vj.sum().clamp_min(1.0)
     fit_pose_valid = meta['fit_param_valid'].cuda() * is_valid_fit[:, None]
     fit_shape_valid = is_valid_fit[:, None]
+    if 'smpl_valid' in meta:
+        # [§92] fit SMPL lech mocap > 25 mm / khong co fit -> tat loss pose / shape / mesh, giu loss khop (nhu JOTR)
+        sv = meta['smpl_valid'].cuda().float().reshape(-1)
+        fit_pose_valid = fit_pose_valid * sv[:, None]
+        fit_shape_valid = fit_shape_valid * sv[:, None]
+        mesh_valid = mesh_valid * sv[:, None, None]
     if bool(cfg.MODEL.get('v12_rotmat_loss', False)):
         from models.fusekin_v11 import aa_to_rotmat_safe
         B_p = fit_pose_valid.shape[0]
@@ -578,6 +584,9 @@ def _apply_awl(trainer, loss_dict):
     if cfg.MODEL.get('v7_no_pose_param_loss', False):
         # v7: goc do IK quyet dinh -> bo loss tham so pose (mau thuan voi IK); van giu trong loss_terms de log
         loss_dict.pop('smpl_pose', None)
+    if cfg.TRAIN.get('no_mesh_loss', False):
+        # [§92] bo loss dinh mesh khoi AWL / tong loss (JOTR khong co); van log trong loss_terms
+        loss_dict.pop('mesh_loss', None)
     if trainer.shape_loss_w <= 0:
         loss_dict.pop('smpl_shape')   # bo han khoi AWL (giu voi gia tri 0 -> trong so AWL ve vo cung -> NaN)
     elif trainer.shape_loss_w != 1.0:
@@ -1079,8 +1088,12 @@ class Student_Trainer:
             gt_pose_input = gt_orig_joint_cam - gt_orig_joint_cam[:, 0:1, :]
             cam_bbox = inputs['cam_bbox'].cuda().float()
 
+            extra_in = {}
+            if 'joints30' in inputs:                           # [§92 heatmap_30] heatmap 30 khop SMPL cho backbone
+                extra_in = {'joints30': inputs['joints30'].cuda().float(),
+                            'joints30_mask': inputs['joints30_mask'].cuda().float()}
             model_output = self.model(input_image, input_pose2d, is_train=True, joints_mask=joints_mask,
-                                      cam_bbox=cam_bbox)
+                                      cam_bbox=cam_bbox, **extra_in)
 
             # ---------- mask khop hop le ----------
             valid_joint = fit_joint_trunc.squeeze(-1) if fit_joint_trunc.dim() == 3 else fit_joint_trunc

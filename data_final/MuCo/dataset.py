@@ -223,11 +223,40 @@ class MuCo(torch.utils.data.Dataset):
         names = self.muco_joints_name if cfg.DATASET.get('jotr_strict', False) else self.muco_joints_name_h36m_alias
         xy = transform_joint_to_other_db(input_muco_joint_img, names, self.h36m_joints_name)[:, :2]
         mask = transform_joint_to_other_db(muco_joint_trunc, names, self.h36m_joints_name)
+        if cfg.DATASET.get('mocap_joint_gt', False):
+            # [§92] 2D mocap sach (khung hm, da lat) doi ten H36M-17 nhu 2D dau vao (jotr_strict: ten goc MuCo nhu JOTR)
+            data['_mocap2d'] = (transform_joint_to_other_db(muco_joint_img, names, self.h36m_joints_name)[:, :2].astype(np.float32),
+                                mask.astype(np.float32).copy())
+            data['_mocap_names'] = names
+        if cfg.MODEL.get('heatmap_30', False):
+            # [§92] 2D dau vao (sau PoseFix) doi ten SMPL-30 theo ten goc MuCo nhu JOTR dataloader/MuCo.py
+            data['_in30'] = (transform_joint_to_other_db(input_muco_joint_img[:, :2], self.muco_joints_name, self.joints_name),
+                             transform_joint_to_other_db(muco_joint_trunc, self.muco_joints_name, self.joints_name))
         if return_clean:
             # GT 2D sach (khung hm), cung phep doi ten khop voi xy -> cung dinh nghia khop
             clean = transform_joint_to_other_db(muco_joint_img, names, self.h36m_joints_name)[:, :2]
             return xy.astype(np.float32), mask.astype(np.float32), clean.astype(np.float32)
         return xy.astype(np.float32), mask.astype(np.float32)
+
+    def _mocap_label(self, data, mesh_mm, do_flip):
+        """[§92 mocap_joint_gt] Nhan khop mocap MuCo -> H36M-17 nhu JOTR dataloader/MuCo.py: 3D root-relative (met), lat
+        nhu anh (CHUA xoay aug), doi ten theo cung bang ten voi 2D dau vao; khop MuCo khong co (Torso / Neck / Nose khi
+        jotr_strict) -> valid 0. smpl_valid = fit lech mocap <= fitting_thr (25 mm). mesh_mm: mesh fit (mm, da lat)."""
+        if '_mocap2d' not in data:
+            raise ValueError('mocap_joint_gt chi ho tro muco_2d_source gt_posefix')
+        names = data['_mocap_names']
+        j = (data['joint_cam'] - data['joint_cam'][self.muco_root_joint_idx, None, :]).astype(np.float32)
+        if do_flip:
+            j[:, 0] = -j[:, 0]
+            for a, b in self.muco_flip_pairs:
+                j[a], j[b] = j[b].copy(), j[a].copy()
+        j3d = transform_joint_to_other_db(j, names, self.h36m_joints_name)
+        valid = transform_joint_to_other_db(np.asarray(data['joint_valid'], dtype=np.float32).reshape(-1, 1),
+                                            names, self.h36m_joints_name)               # da lat trong _jotr_posefix_input
+        err = self.get_fitting_error(data['joint_cam'], mesh_mm, do_flip)
+        j2d, trunc2d = data['_mocap2d']
+        return {'j3d': j3d / 1000., 'valid3d': valid, 'j2d': j2d, 'trunc2d': trunc2d,
+                'smpl_valid': float(err <= self.fitting_thr)}
 
     def _halpe_input(self, data, do_flip, img_shape, img2bb_trans):
         """Halpe-26 (da doi H36M-17, pixel anh goc) -> 2D dau vao khung output_hm_shape (giong Human36M._halpe_input).
@@ -361,9 +390,12 @@ class MuCo(torch.utils.data.Dataset):
             else:
                 xy, mask = self._halpe_input(data, do_flip, img_shape, img2bb_trans)
             mesh, _, pose, shape = self.get_smpl_coord(smpl_param, cam_param, do_flip, img_shape)
+            mocap = None
+            if cfg.DATASET.get('mocap_joint_gt', False):
+                mocap = self._mocap_label(data, mesh, do_flip)             # [§92] nhan khop mocap + smpl_valid
             return fusekin_train_sample(self, img, img2bb_trans, rot, do_flip, bbox, img_shape, img_path,
                                         xy, mask, mesh / 1000., pose, shape, cam_param, cam_param,
-                                        xy_clean=xy_clean)
+                                        xy_clean=xy_clean, mocap=mocap, in30=data.get('_in30'))
 
         # muco gt
         muco_joint_img = data['joint_img']

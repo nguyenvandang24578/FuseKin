@@ -926,7 +926,10 @@ class V11Net(nn.Module):
         pose = aggregate(hyp, xy, log_b, 'mean')
         return pose - pose[:, 0:1], hyp - hyp[:, :, 0:1], xy[:, :N_JOINT], log_b[:, :N_JOINT]
 
-    def forward(self, image, joints, is_train=True, joints_mask=None, pose_2d=None, cam_bbox=None):
+    def forward(self, image, joints, is_train=True, joints_mask=None, pose_2d=None, cam_bbox=None,
+                joints30=None, joints30_mask=None):
+        """joints30 (B, 30, 2) [-1, 1], joints30_mask (B, 30, 1) (§92, MODEL.heatmap_30): neu co -> heatmap vao backbone
+        dung 30 khop SMPL nhu JOTR thay 17 khop; Refiner / lifter / token khop van dung 17 khop joints."""
         assert cam_bbox is not None, "FuseKin v11 can inputs['cam_bbox']"
         B = image.shape[0]
         p2 = joints[:, 0] if joints.dim() == 4 else joints
@@ -940,6 +943,10 @@ class V11Net(nn.Module):
             m = m * (torch.rand_like(m) >= self.joint_drop).float()
 
         keep_s = None
+        if joints30 is not None and self.ref_heatmap:
+            raise ValueError('heatmap_30 khong dung chung voi v11_ref_heatmap')
+        if getattr(self, 'heatmap_30', False) and joints30 is None:
+            raise ValueError("MODEL.heatmap_30: model can inputs['joints30'] / ['joints30_mask'] (kiem tra dataset / script goi model)")
         if self.ref_heatmap:
             if bool(cfg.MODEL.get('v11_test_drop3d', False)):
                 keep_s = torch.zeros(B, 1, 1, device=image.device)
@@ -953,6 +960,13 @@ class V11Net(nn.Module):
             hm_xy = torch.where(keep_s > 0.5, ref_xy.float(), p2[..., :2].float())
             hm_mask = torch.where(keep_s > 0.5, ref_conf, m)
             heat = make_heatmaps(hm_xy, hm_mask, size=image.shape[-1] // 4, sigma=float(cfg.MODEL.v3_heatmap_sigma))
+        elif joints30 is not None:
+            # [§92 heatmap_30] heatmap 30 khop SMPL; bo ngau nhien khop luc train cung ti le joint_drop nhu 17 khop
+            m30 = joints30_mask.reshape(B, -1, 1).float()
+            if self.training and self.joint_drop > 0:
+                m30 = m30 * (torch.rand_like(m30) >= self.joint_drop).float()
+            heat = make_heatmaps(joints30.float(), m30, size=image.shape[-1] // 4,
+                                 sigma=float(cfg.MODEL.v3_heatmap_sigma))
         else:
             heat = make_heatmaps(p2, m, size=image.shape[-1] // 4, sigma=float(cfg.MODEL.v3_heatmap_sigma))
 
