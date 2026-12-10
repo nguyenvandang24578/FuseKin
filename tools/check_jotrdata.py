@@ -24,6 +24,11 @@ import os, sys
 sys.path.append('./lib')
 sys.path.append('./')
 sys.path.append('./main')
+# giong main/train.py: 1 luong / tien trinh -> tranh treo / cham khi DataLoader fork worker sau khi torch da chay
+os.environ['OMP_NUM_THREADS'] = '1'
+os.environ['OPENBLAS_NUM_THREADS'] = '1'
+os.environ['MKL_NUM_THREADS'] = '1'
+os.environ['NUMEXPR_NUM_THREADS'] = '1'
 import argparse
 import time
 import traceback
@@ -38,6 +43,7 @@ parser.add_argument('--test_sets', type=str, default='3dpw,3dpw-crowd')
 parser.add_argument('--iters', type=int, default=3, help='so buoc train thu')
 parser.add_argument('--bs', type=int, default=0, help='batch train thu; 0 = TRAIN.batch_size')
 parser.add_argument('--skip_model', action='store_true')
+parser.add_argument('--workers', type=int, default=0, help='worker DataLoader cho batch train thu (0 = doc tuan tu, an toan)')
 parser.add_argument('--seed', type=int, default=0)
 parser.add_argument('--out_dir', type=str, default='output/check_jotrdata')
 args = parser.parse_args()
@@ -48,6 +54,9 @@ import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, ConcatDataset, WeightedRandomSampler
 from torch.utils.data.dataloader import default_collate
+import cv2
+cv2.setNumThreads(0)
+cv2.ocl.setUseOpenCL(False)
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
@@ -73,8 +82,8 @@ SMPL30_SK = [(0, 1), (1, 4), (4, 7), (7, 10), (0, 2), (2, 5), (5, 8), (8, 11), (
              (14, 17), (17, 19), (19, 21), (21, 23), (9, 13), (13, 16), (16, 18), (18, 20), (20, 22), (9, 12),
              (12, 24), (24, 15), (24, 25), (24, 26), (25, 27), (26, 28), (24, 29)]
 # cap khop cung ten (H36M-17 idx -> SMPL-30 idx) de so joints17 <-> joints30
-PAIR_17_30 = [(0, 0), (1, 2), (2, 5), (3, 8), (4, 1), (5, 4), (6, 7), (7, 3), (8, 12), (9, 24), (10, 15),
-              (11, 16), (12, 18), (13, 20), (14, 17), (15, 19), (16, 21)]
+PAIR_17_30 = [(0, 0), (1, 2), (2, 5), (3, 8), (4, 1), (5, 4), (6, 7), (7, 3), (8, 12), (9, 24), (10, 29),
+              (11, 16), (12, 18), (13, 20), (14, 17), (15, 19), (16, 21)]   # H36M 'Head' cua dataset = SMPL 'Head_top' (29)
 IMG = 256.0
 N_ERR = [0]   # dem loi nghiem trong
 
@@ -486,13 +495,14 @@ if trainer is not None:
     ratio = list(cfg.TRAIN.get('dataset_ratio', []) or [1.0] * len(datasets))
     w = np.concatenate([np.full(len(d), r / len(d)) for d, r in zip(datasets, ratio)])
     sampler = WeightedRandomSampler(torch.as_tensor(w), num_samples=bs * args.iters, replacement=True)
-    dl = DataLoader(ConcatDataset(datasets), batch_size=bs, sampler=sampler, num_workers=cfg.DATASET.workers)
+    dl = DataLoader(ConcatDataset(datasets), batch_size=bs, sampler=sampler, num_workers=args.workers)
     batches = []
     t0 = time.time()
+    print(f'  doc {args.iters} batch x {bs} mau ({args.workers} worker)...', flush=True)
     try:
         for b in dl:
             batches.append(b)
-        print(f'  {len(batches)} batch x {bs} mau (DataLoader {cfg.DATASET.workers} worker): {time.time() - t0:.1f} s')
+        print(f'  {len(batches)} batch x {bs} mau (DataLoader {args.workers} worker): {time.time() - t0:.1f} s')
     except Exception:
         traceback.print_exc()
         bad('DataLoader tron 4 bo loi (collate / worker)')
