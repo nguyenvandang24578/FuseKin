@@ -228,7 +228,7 @@ class MuCo(torch.utils.data.Dataset):
             data['_mocap2d'] = (transform_joint_to_other_db(muco_joint_img, names, self.h36m_joints_name)[:, :2].astype(np.float32),
                                 mask.astype(np.float32).copy())
             data['_mocap_names'] = names
-        if cfg.MODEL.get('heatmap_30', False):
+        if cfg.MODEL.get('heatmap_30', False) or cfg.MODEL.get('jotr_pose_online', False):   # [§95b] JOTR online can 2D SMPL-30
             # [§92] 2D dau vao (sau PoseFix) doi ten SMPL-30 theo ten goc MuCo nhu JOTR dataloader/MuCo.py
             data['_in30'] = (transform_joint_to_other_db(input_muco_joint_img[:, :2], self.muco_joints_name, self.joints_name),
                              transform_joint_to_other_db(muco_joint_trunc, self.muco_joints_name, self.joints_name))

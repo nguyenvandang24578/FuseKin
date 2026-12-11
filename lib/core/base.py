@@ -1094,6 +1094,8 @@ class Student_Trainer:
                             'joints30_mask': inputs['joints30_mask'].cuda().float()}
             if 'jpose' in inputs:                              # [§95] pose 3D JOTR tinh san (MODEL.jotr_pose_cache)
                 extra_in['jpose'] = inputs['jpose'].cuda().float()
+            if 'vrot_flag' in inputs:                          # [§95b] JOTR online: mau co nhan xoay view_rot
+                extra_in['vrot_flag'] = inputs['vrot_flag'].cuda().float()
             model_output = self.model(input_image, input_pose2d, is_train=True, joints_mask=joints_mask,
                                       cam_bbox=cam_bbox, **extra_in)
 

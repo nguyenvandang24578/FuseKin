@@ -937,7 +937,7 @@ class V11Net(nn.Module):
         return pose - pose[:, 0:1], hyp - hyp[:, :, 0:1], xy[:, :N_JOINT], log_b[:, :N_JOINT]
 
     def forward(self, image, joints, is_train=True, joints_mask=None, pose_2d=None, cam_bbox=None,
-                joints30=None, joints30_mask=None, jpose=None):
+                joints30=None, joints30_mask=None, jpose=None, vrot_flag=None):
         """joints30 (B, 30, 2) [-1, 1], joints30_mask (B, 30, 1) (§92, MODEL.heatmap_30): neu co -> heatmap vao backbone
         dung 30 khop SMPL nhu JOTR thay 17 khop; Refiner / lifter / token khop van dung 17 khop joints."""
         assert cam_bbox is not None, "FuseKin v11 can inputs['cam_bbox']"
@@ -948,12 +948,17 @@ class V11Net(nn.Module):
         else:
             m = joints_mask.reshape(B, N_JOINT, 1).float()
 
+        if jpose is None and bool(cfg.MODEL.get('jotr_pose_online', False)):
+            # [§95b] JOTR dong bang chay truc tiep tren crop nay (2D SMPL-30 nhu JOTR) -> pose H36M-17 root-relative
+            from utils import jotr_online
+            assert joints30 is not None, "jotr_pose_online can inputs['joints30'] / ['joints30_mask']"
+            jpose = jotr_online.predict(image, joints30, joints30_mask, cam_bbox, vrot_flag)
         lift, hyp, ref_xy, ref_logb = self.lift(image, p2, m, cam_bbox, jpose)
         if self.training and self.joint_drop > 0:
             m = m * (torch.rand_like(m) >= self.joint_drop).float()
 
         keep_s = None
-        if joints30 is not None and self.ref_heatmap:
+        if joints30 is not None and self.ref_heatmap and getattr(self, 'heatmap_30', False):
             raise ValueError('heatmap_30 khong dung chung voi v11_ref_heatmap')
         if getattr(self, 'heatmap_30', False) and joints30 is None:
             raise ValueError("MODEL.heatmap_30: model can inputs['joints30'] / ['joints30_mask'] (kiem tra dataset / script goi model)")
@@ -970,8 +975,8 @@ class V11Net(nn.Module):
             hm_xy = torch.where(keep_s > 0.5, ref_xy.float(), p2[..., :2].float())
             hm_mask = torch.where(keep_s > 0.5, ref_conf, m)
             heat = make_heatmaps(hm_xy, hm_mask, size=image.shape[-1] // 4, sigma=float(cfg.MODEL.v3_heatmap_sigma))
-        elif joints30 is not None:
-            # [§92 heatmap_30] heatmap 30 khop SMPL; bo ngau nhien khop luc train cung ti le joint_drop nhu 17 khop
+        elif joints30 is not None and getattr(self, 'heatmap_30', False):
+            # [§92 heatmap_30] (§95b: joints30 co the chi de chay JOTR online -> khong dung cho heatmap neu tat heatmap_30) heatmap 30 khop SMPL; bo ngau nhien khop luc train cung ti le joint_drop nhu 17 khop
             m30 = joints30_mask.reshape(B, -1, 1).float()
             if self.training and self.joint_drop > 0:
                 m30 = m30 * (torch.rand_like(m30) >= self.joint_drop).float()

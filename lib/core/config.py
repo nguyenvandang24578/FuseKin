@@ -539,6 +539,13 @@ cfg.MODEL.heatmap_30 = False
 # [2026-12-11, §95] Pose 3D dau vao Student lay tu cache pose JOTR (JOTR/cache_pose_fusekin.py) thay Refiner + ImgLifter.
 #   '' = tat. Co gia tri = thu muc chua jpose_<bo>.pkl. Refiner bo: ref_xy = 2D dau vao, ref_logb = 0 (khop mask 0 -> 4), K = 1.
 cfg.MODEL.jotr_pose_cache = ''
+# [2026-12-11, §95b] Pose 3D dau vao Student = JOTR chay TRUC TIEP moi batch (dong bang, eval, no_grad) tren dung crop da aug.
+#   Can 2D SMPL-30 (joints30, nhu JOTR) -> dataset tra joints30 nhung heatmap Student van 17 khop (tru khi heatmap_30).
+#   jotr_online_view_rot: nhan COCO / CrowdPose bi xoay view_rot (camera ao -> camera uoc luong); True = xoay pose JOTR cung
+#   view_rot cho cac mau do (chon theo tools/check_jotr_online.py). Refiner / lifter khong chay (nhu jotr_pose_cache).
+cfg.MODEL.jotr_pose_online = False
+cfg.MODEL.jotr_online_ckpt = 'JOTR/checkpoint/3dpw_best_ckpt.pth.tar'
+cfg.MODEL.jotr_online_view_rot = False
 # [B] Feature anh F16 (layer3) + F8 (layer4) lay tai khop 2D -> cong vao token khop (Linear khoi tao 0).
 cfg.MODEL.v3_joint_feat = False
 # [B'] Bias attention theo so hop tren khung xuong trong self-attn giua cac khop (BlockGCN), khoi tao 0.

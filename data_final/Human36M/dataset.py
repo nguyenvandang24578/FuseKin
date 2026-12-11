@@ -257,7 +257,7 @@ class Human36M(torch.utils.data.Dataset):
             # [§92] 2D mocap sach (khung hm, H36M-17, da lat) + trunc -> nhan 2D (orig_joint_img) nhu JOTR
             data['_mocap2d'] = (h36m_joint_img[:, :2].astype(np.float32).copy(),
                                 h36m_joint_trunc.astype(np.float32).copy())
-        if cfg.MODEL.get('heatmap_30', False):
+        if cfg.MODEL.get('heatmap_30', False) or cfg.MODEL.get('jotr_pose_online', False):   # [§95b] JOTR online can 2D SMPL-30
             # [§92] 2D dau vao (sau PoseFix) doi ten SMPL-30 nhu JOTR dataloader/Human36M.py
             data['_in30'] = (transform_joint_to_other_db(input_h36m_joint_img[:, :2], self.h36m_joints_name, self.joints_name),
                              transform_joint_to_other_db(h36m_joint_trunc, self.h36m_joints_name, self.joints_name))

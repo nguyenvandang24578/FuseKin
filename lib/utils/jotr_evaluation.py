@@ -53,6 +53,8 @@ def evaluate_3dpw_subset(model, dataset, loader, device='cuda', with_lifter=Fals
                              'joints30_mask': model_inputs['joints30_mask'].float()}
                 if 'jpose' in model_inputs:                    # [§95] pose 3D JOTR tinh san (MODEL.jotr_pose_cache)
                     extra['jpose'] = model_inputs['jpose'].float()
+                if 'vrot_flag' in model_inputs:                # [§95b] (tap test khong co -> 0)
+                    extra['vrot_flag'] = model_inputs['vrot_flag'].float()
                 outputs = model(
                     model_inputs['img'], model_inputs['joints'],
                     is_train=False,

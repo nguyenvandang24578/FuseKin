@@ -237,7 +237,7 @@ class MSCOCO(torch.utils.data.Dataset):
         input_coco_joint_img[:, 0] = input_coco_joint_img[:, 0] / cfg.input_img_shape[1] * cfg.output_hm_shape[2]
         input_coco_joint_img[:,1] = input_coco_joint_img[:,1] / cfg.input_img_shape[0] * cfg.output_hm_shape[1]
 
-        if cfg.MODEL.get('heatmap_30', False):
+        if cfg.MODEL.get('heatmap_30', False) or cfg.MODEL.get('jotr_pose_online', False):   # [§95b] JOTR online can 2D SMPL-30
             # [§92] 2D dau vao (sau PoseFix) doi ten SMPL-30 nhu JOTR
             data['_in30'] = (transform_joint_to_other_db(input_coco_joint_img[:, :2], self.coco_joints_name, self.joints_name),
                              transform_joint_to_other_db(coco_joint_trunc, self.coco_joints_name, self.joints_name))

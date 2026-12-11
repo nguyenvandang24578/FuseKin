@@ -93,7 +93,7 @@ class Human36M17Dataset(Dataset):
     def __getitem__(self, index):
         inputs, targets, meta = self.dataset[index]
         inputs, targets, meta = dict(inputs), dict(targets), dict(meta)
-        if cfg.MODEL.get('heatmap_30', False) and 'joints30' not in inputs:
+        if (cfg.MODEL.get('heatmap_30', False) or cfg.MODEL.get('jotr_pose_online', False)) and 'joints30' not in inputs:
             # [§92 heatmap_30] 3DPW tra 2D dau vao o bo SMPL-30 (truoc khi doi H36M-17) -> dung thang lam joints30 nhu JOTR
             raw = np.asarray(inputs['joints'], dtype=np.float32)
             if raw.shape[0] != 30 or len(self.dataset.joints_name) != 30:

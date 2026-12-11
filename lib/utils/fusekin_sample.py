@@ -134,10 +134,13 @@ def fusekin_train_sample(ds, img, img2bb_trans, rot, do_flip, bbox, img_shape, i
         if no_fit:
             raise ValueError('jotr_pose_cache chua ho tro keep_2d_only')
         inputs['jpose'] = jpose
-    if cfg.MODEL.get('heatmap_30', False):
+    if cfg.MODEL.get('jotr_pose_online', False):
+        # [§95b] 1 = nhan 3D cua mau nay da xoay view_rot (MSCOCO / CrowdPose) -> model co the xoay pose JOTR theo
+        inputs['vrot_flag'] = np.float32(1.0 if use_view_rot else 0.0)
+    if cfg.MODEL.get('heatmap_30', False) or cfg.MODEL.get('jotr_pose_online', False):
         # [heatmap_30] 2D dau vao SMPL-30 (khung hm) cho heatmap backbone; wrapper chuan hoa ve [-1, 1]
         if in30 is None:
-            raise ValueError('MODEL.heatmap_30 can 2D dau vao SMPL-30 (in30) tu dataset')
+            raise ValueError('MODEL.heatmap_30 / jotr_pose_online can 2D dau vao SMPL-30 (in30) tu dataset')
         m30 = np.asarray(in30[1], dtype=np.float32).reshape(N_SMPL30, 1)
         inputs['joints30'] = (np.asarray(in30[0], dtype=np.float32).reshape(N_SMPL30, 2) * (m30 > 0)).astype(np.float32)
         inputs['joints30_mask'] = m30
