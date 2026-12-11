@@ -8,7 +8,11 @@ Chay:  python tools/check_jpose.py --cfg ./config/train_sf_jotrpose_no3dpw256k_1
 """
 import os, sys
 sys.path.append('./lib'); sys.path.append('./'); sys.path.append('./main')
-os.environ.setdefault('OMP_NUM_THREADS', '1')
+os.environ["OMP_NUM_THREADS"] = "1"
+os.environ["OPENBLAS_NUM_THREADS"] = "1"
+os.environ["MKL_NUM_THREADS"] = "1"
+os.environ["VECLIB_MAXIMUM_THREADS"] = "1"  # cho Apple Accelerate/vecLib
+os.environ["NUMEXPR_NUM_THREADS"] = "1"
 import argparse
 parser = argparse.ArgumentParser()
 parser.add_argument('--cfg', required=True)
