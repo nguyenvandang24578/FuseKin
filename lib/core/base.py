@@ -1092,6 +1092,8 @@ class Student_Trainer:
             if 'joints30' in inputs:                           # [§92 heatmap_30] heatmap 30 khop SMPL cho backbone
                 extra_in = {'joints30': inputs['joints30'].cuda().float(),
                             'joints30_mask': inputs['joints30_mask'].cuda().float()}
+            if 'jpose' in inputs:                              # [§95] pose 3D JOTR tinh san (MODEL.jotr_pose_cache)
+                extra_in['jpose'] = inputs['jpose'].cuda().float()
             model_output = self.model(input_image, input_pose2d, is_train=True, joints_mask=joints_mask,
                                       cam_bbox=cam_bbox, **extra_in)
 

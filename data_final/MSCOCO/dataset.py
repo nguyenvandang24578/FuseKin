@@ -379,7 +379,7 @@ class MSCOCO(torch.utils.data.Dataset):
                                         xy_clean=xy_clean,
                                         is_3d=False, hand30=hand30, hand30_trunc=hand30_trunc,
                                         hand17=hand17, hand17_trunc=hand17_trunc,
-                                        in30=data.get('_in30'))   # pseudo-GT
+                                        in30=data.get('_in30'), tight_bbox=data['tight_bbox'])   # pseudo-GT
         
         if self.data_split == 'train':
             # coco gt

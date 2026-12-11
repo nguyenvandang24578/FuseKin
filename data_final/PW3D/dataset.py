@@ -545,6 +545,7 @@ class PW3D(torch.utils.data.Dataset):
             inputs = {'img': img, 'joints': joint_coord_img, 'joints_mask': joint_trunc}
             # vi tri bbox so voi camera (CLIFF) -> lifter biet goc nhin cua camera toi nguoi
             inputs['cam_bbox'] = cam_bbox_feat(bbox, cam_param, data['img_shape'], do_flip, rot)
+            assert not cfg.MODEL.get('jotr_pose_cache', ''), 'jotr_pose_cache chua ho tro 3dpw-train'
             targets = {'orig_joint_img': orig_joint_img, 'orig_joint_cam': orig_joint_cam, 'fit_joint_cam': fit_joint_cam, 'pose_param': smpl_pose, 'shape_param': smpl_shape, 'smpl_mesh_cam': smpl_mesh_cam}
             meta_info = {
                 'img_path': img_path, 'img2bb_trans': img2bb_trans.astype(np.float32),  # de ve hinh
@@ -561,6 +562,11 @@ class PW3D(torch.utils.data.Dataset):
             inputs = {'img': img, 'joints': joint_coord_img, 'joints_mask': joint_trunc}
             # vi tri bbox so voi camera (CLIFF) -> lifter biet goc nhin cua camera toi nguoi
             inputs['cam_bbox'] = cam_bbox_feat(bbox, cam_param, data['img_shape'], do_flip, rot)
+            if cfg.MODEL.get('jotr_pose_cache', ''):
+                # [§95] pose 3D JOTR tinh san cho tap test nay (camera that, khong lat / xoay) thay Refiner + lifter
+                from utils import jotr_pose_cache
+                jp = jotr_pose_cache.lookup(self.data_name, img_path, data['tight_bbox'])
+                inputs['jpose'] = np.zeros((17, 3), dtype=np.float32) if jp is None else jp.astype(np.float32)
             targets = {'smpl_mesh_cam': smpl_mesh_cam}
             meta_info = {'bb2img_trans': bb2img_trans, 'img2bb_trans': img2bb_trans, 'bbox': bbox, 'tight_bbox': data['tight_bbox'], 'aid': aid, 'idx': idx, 'img_path':img_path,
                          'img_shape': data['img_shape'], 'raw_joint_coord_img': raw_joint_coord_img}

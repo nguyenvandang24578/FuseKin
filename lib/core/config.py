@@ -536,6 +536,9 @@ cfg.MODEL.v3_heatmap_sigma = 2.0
 # [2026-12-10, §92] Heatmap 2D vao backbone Student dung 30 khop SMPL (co mat / tai) nhu JOTR thay vi H36M-17.
 #   Dataset tra them inputs['joints30'], ['joints30_mask']; Refiner / lifter van dung 17 khop.
 cfg.MODEL.heatmap_30 = False
+# [2026-12-11, §95] Pose 3D dau vao Student lay tu cache pose JOTR (JOTR/cache_pose_fusekin.py) thay Refiner + ImgLifter.
+#   '' = tat. Co gia tri = thu muc chua jpose_<bo>.pkl. Refiner bo: ref_xy = 2D dau vao, ref_logb = 0 (khop mask 0 -> 4), K = 1.
+cfg.MODEL.jotr_pose_cache = ''
 # [B] Feature anh F16 (layer3) + F8 (layer4) lay tai khop 2D -> cong vao token khop (Linear khoi tao 0).
 cfg.MODEL.v3_joint_feat = False
 # [B'] Bias attention theo so hop tren khung xuong trong self-attn giua cac khop (BlockGCN), khoi tao 0.

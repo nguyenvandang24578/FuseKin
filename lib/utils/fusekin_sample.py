@@ -21,6 +21,9 @@ from core.config import cfg
 from utils.transforms import cam2pixel
 from utils.cam_bbox import cam_bbox_feat, view_rot
 from utils.dense2d import dense_vertex_ids, project_dense, project_points
+from utils import jotr_pose_cache
+
+H36M_FLIP_PAIRS = ((1, 4), (2, 5), (3, 6), (14, 11), (15, 12), (16, 13))
 
 NO_PARAM_JOINTS = ('L_Ankle', 'R_Ankle', 'L_Toe', 'R_Toe', 'L_Wrist', 'R_Wrist', 'L_Hand', 'R_Hand')   # giong 3DPW
 N_SMPL30 = 30   # so khop SMPL cua utils/smpl.py (24 + mui, 2 mat, 2 tai, dinh dau) -- nhu JOTR
@@ -29,7 +32,7 @@ N_SMPL30 = 30   # so khop SMPL cua utils/smpl.py (24 + mui, 2 mat, 2 tai, dinh d
 def fusekin_train_sample(ds, img, img2bb_trans, rot, do_flip, bbox, img_shape, img_path,
                          xy, mask, mesh_cam, smpl_pose, smpl_shape, proj_cam, feat_cam, use_view_rot=False,
                          xy_clean=None, is_3d=True, hand30=None, hand30_trunc=None,
-                         hand17=None, hand17_trunc=None, mocap=None, in30=None):
+                         hand17=None, hand17_trunc=None, mocap=None, in30=None, tight_bbox=None):
     """
     ds        : dataset (can h36m_joint_regressor, smpl, joints_name)
     xy, mask  : 2D Halpe (17, 2) khung output_hm_shape (da lat + affine), conf (17, 1)
@@ -48,6 +51,7 @@ def fusekin_train_sample(ds, img, img2bb_trans, rot, do_flip, bbox, img_shape, i
     mocap     : (§92, cfg.DATASET.mocap_joint_gt) dict nhan mocap H36M / MuCo, DA LAT, CHUA xoay aug:
                 j3d (17, 3) met, valid3d (17, 1), j2d (17, 2) khung hm, trunc2d (17, 1), smpl_valid (0 / 1: fit <= 25 mm)
                 -> thay khop 3D / 2D tinh tu mesh; smpl_valid tat loss pose / shape (/ mesh) khi fit lech.
+    tight_bbox: (§95, cfg.MODEL.jotr_pose_cache) bbox chat (x, y, w, h) anh goc, de tra pose JOTR trong cache.
     in30      : (§92, cfg.MODEL.heatmap_30) (xy30 (30, 2) khung hm, mask30 (30, 1)) 2D dau vao doi ten SMPL-30 nhu JOTR.
     """
     sup_on = bool(cfg.TRAIN.get('sup3d_mocap_only', False)) or bool(cfg.TRAIN.get('sup2d_hand_label', False))
@@ -91,6 +95,21 @@ def fusekin_train_sample(ds, img, img2bb_trans, rot, do_flip, bbox, img_shape, i
         root_rot, _ = cv2.Rodrigues(pose[0])
         pose[0] = cv2.Rodrigues(np.dot(R, root_rot))[0].reshape(3)
 
+        jpose = None
+        if jotr_pose_cache.enabled():
+            # [§95] pose JOTR (root-relative, he camera goc, khong aug) -> lat (doi dau x + doi cap khop) -> cung R voi nhan
+            assert tight_bbox is not None, 'jotr_pose_cache can tight_bbox'
+            p = jotr_pose_cache.lookup(type(ds).__name__, img_path, tight_bbox)
+            if p is None:
+                jpose = np.zeros((17, 3), dtype=np.float32)
+            else:
+                p = np.asarray(p, dtype=np.float32).copy()
+                if do_flip:
+                    p[:, 0] *= -1.0
+                    for a_, b_ in H36M_FLIP_PAIRS:
+                        p[[a_, b_]] = p[[b_, a_]]
+                jpose = np.dot(p - p[0:1], R.T).astype(np.float32)
+
         if mocap is not None:
             # [mocap_joint_gt] nhan khop = mocap (nhu JOTR): 3D root-relative (Pelvis) roi xoay aug cung R; khop thieu
             # (MuCo: Torso / Neck / Nose) valid = 0 -> toa do 0, khong tinh loss
@@ -111,6 +130,10 @@ def fusekin_train_sample(ds, img, img2bb_trans, rot, do_flip, bbox, img_shape, i
               'joints': np.concatenate([xy, mask], axis=1).astype(np.float32),
               'joints_mask': mask.astype(np.float32),
               'cam_bbox': cam_bbox_feat(bbox, feat_cam, img_shape, do_flip, rot)}
+    if jotr_pose_cache.enabled():
+        if no_fit:
+            raise ValueError('jotr_pose_cache chua ho tro keep_2d_only')
+        inputs['jpose'] = jpose
     if cfg.MODEL.get('heatmap_30', False):
         # [heatmap_30] 2D dau vao SMPL-30 (khung hm) cho heatmap backbone; wrapper chuan hoa ve [-1, 1]
         if in30 is None:

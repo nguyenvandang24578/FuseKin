@@ -51,6 +51,8 @@ def evaluate_3dpw_subset(model, dataset, loader, device='cuda', with_lifter=Fals
                 if 'joints30' in model_inputs:                 # [§92 heatmap_30] heatmap 30 khop SMPL
                     extra = {'joints30': model_inputs['joints30'].float(),
                              'joints30_mask': model_inputs['joints30_mask'].float()}
+                if 'jpose' in model_inputs:                    # [§95] pose 3D JOTR tinh san (MODEL.jotr_pose_cache)
+                    extra['jpose'] = model_inputs['jpose'].float()
                 outputs = model(
                     model_inputs['img'], model_inputs['joints'],
                     is_train=False,

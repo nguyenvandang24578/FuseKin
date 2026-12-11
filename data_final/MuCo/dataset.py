@@ -395,7 +395,8 @@ class MuCo(torch.utils.data.Dataset):
                 mocap = self._mocap_label(data, mesh, do_flip)             # [§92] nhan khop mocap + smpl_valid
             return fusekin_train_sample(self, img, img2bb_trans, rot, do_flip, bbox, img_shape, img_path,
                                         xy, mask, mesh / 1000., pose, shape, cam_param, cam_param,
-                                        xy_clean=xy_clean, mocap=mocap, in30=data.get('_in30'))
+                                        xy_clean=xy_clean, mocap=mocap, in30=data.get('_in30'),
+                                        tight_bbox=data['tight_bbox'])
 
         # muco gt
         muco_joint_img = data['joint_img']

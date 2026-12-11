@@ -908,8 +908,18 @@ class V11Net(nn.Module):
         return self
 
     @torch.no_grad()
-    def lift(self, image, p2, jm, cam_bbox):
-        """Chay Refiner2D + ImgLifter dong bang -> lift (B,17,3), hyp (B,K,17,3), ref_xy (B,17,2), ref_logb (B,17)."""
+    def lift(self, image, p2, jm, cam_bbox, jpose=None):
+        """Chay Refiner2D + ImgLifter dong bang -> lift (B,17,3), hyp (B,K,17,3), ref_xy (B,17,2), ref_logb (B,17).
+        [§95] jpose (B,17,3) (MODEL.jotr_pose_cache): pose JOTR tinh san -> lift = jpose, hyp = 1 gia thuyet (std = 0),
+        ref_xy = 2D dau vao, ref_logb = 0 (khop mask 0 -> 4 de trong so fit weak-perspective ~ 0). Khong chay Refiner / lifter."""
+        if jpose is not None:
+            B = image.shape[0]
+            pose = jpose.float().reshape(B, N_JOINT, 3)
+            pose = pose - pose[:, 0:1]
+            m = jm.reshape(B, N_JOINT).float()
+            return pose, pose[:, None], p2[..., :2].float(), torch.where(m > 0, torch.zeros_like(m), torch.full_like(m, 4.0))
+        if bool(cfg.MODEL.get('jotr_pose_cache', '')):
+            raise ValueError('MODEL.jotr_pose_cache bat nhung inputs khong co jpose')
         from models.img_lifter import ImgLifter, aggregate
         from utils.img_lifter_tools import refiner_inputs, lifter_det
         B = image.shape[0]
@@ -927,7 +937,7 @@ class V11Net(nn.Module):
         return pose - pose[:, 0:1], hyp - hyp[:, :, 0:1], xy[:, :N_JOINT], log_b[:, :N_JOINT]
 
     def forward(self, image, joints, is_train=True, joints_mask=None, pose_2d=None, cam_bbox=None,
-                joints30=None, joints30_mask=None):
+                joints30=None, joints30_mask=None, jpose=None):
         """joints30 (B, 30, 2) [-1, 1], joints30_mask (B, 30, 1) (§92, MODEL.heatmap_30): neu co -> heatmap vao backbone
         dung 30 khop SMPL nhu JOTR thay 17 khop; Refiner / lifter / token khop van dung 17 khop joints."""
         assert cam_bbox is not None, "FuseKin v11 can inputs['cam_bbox']"
@@ -938,7 +948,7 @@ class V11Net(nn.Module):
         else:
             m = joints_mask.reshape(B, N_JOINT, 1).float()
 
-        lift, hyp, ref_xy, ref_logb = self.lift(image, p2, m, cam_bbox)
+        lift, hyp, ref_xy, ref_logb = self.lift(image, p2, m, cam_bbox, jpose)
         if self.training and self.joint_drop > 0:
             m = m * (torch.rand_like(m) >= self.joint_drop).float()
 
