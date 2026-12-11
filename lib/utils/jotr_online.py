@@ -11,7 +11,9 @@ predict(image, joints30, mask30, cam_bbox, vrot_flag):
   -> pose (B, 17, 3) H36M-17 (regressor J_regressor_h36m_correct x mesh JOTR), root-relative, met, he camera cua crop.
   cfg.MODEL.jotr_online_view_rot: mau co vrot_flag = 1 (MSCOCO / CrowdPose) xoay them view_rot(cam_bbox dx, dy) (nhu nhan).
 """
+import contextlib
 import importlib
+import io
 import os
 import os.path as osp
 import sys
@@ -92,7 +94,8 @@ def predict(image, joints30, mask30, cam_bbox=None, vrot_flag=None):
     hw = torch.tensor([cfg.output_hm_shape[2], cfg.output_hm_shape[1]], device=j.device, dtype=j.dtype)
     j = (j + 1.0) * 0.5 * hw * (m > 0).float()                      # [-1, 1] -> khung hm (64) nhu dataloader JOTR
     inputs = {'img': image.float(), 'joints': j, 'joints_mask': m}
-    with torch.cuda.amp.autocast(enabled=True):
+    # VPoser cua JOTR (decode) in shape moi buoc tren server -> nuot stdout trong luc chay JOTR (tqdm ghi stderr, khong anh huong)
+    with torch.cuda.amp.autocast(enabled=True), contextlib.redirect_stdout(io.StringIO()):
         out = model(inputs, {}, {}, 'test')
     mesh = out['smpl_mesh_cam'].float()                              # (B, 6890, 3) root-relative (Pelvis SMPL)
     p = torch.einsum('jk,bkc->bjc', reg.to(mesh.device), mesh)
