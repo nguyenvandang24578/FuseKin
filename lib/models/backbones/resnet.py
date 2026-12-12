@@ -94,13 +94,15 @@ class ResNetBackbone(nn.Module):
         self.input_std.copy_(torch.tensor(std, dtype=self.input_std.dtype).view(1, 3, 1, 1))
 
     def load_pretrained(self, source, spin_checkpoint='data_final/base_data/spin_model_checkpoint.pth.tar',
-                        pose2d_checkpoint=''):
+                        pose2d_checkpoint='', crowdnet_checkpoint=''):
         """Nap trong so pretrain cho backbone va bat chuan hoa ImageNet.
 
         source: 'spin'     -> ResNet-50 cua SPIN/HMR (train cho bai toan dung mesh nguoi), lay tu spin_checkpoint
                 'imagenet' -> ResNet ImageNet cua torchvision (can mang hoac file da cache)
                 'simplebaseline' -> ResNet-50 cua SimpleBaseline (Xiao et al. 2018, 2D pose COCO),
                               lay tu pose2d_checkpoint (vd pose_resnet_50_256x192.pth.tar); bo deconv/final_layer
+                '3dcrowdnet' -> ResNet-50 cua 3DCrowdNet (khoi tao cua JOTR), lay 'module.backbone.*' trong
+                              crowdnet_checkpoint['network']; anh RGB [0, 1] KHONG chuan hoa ImageNet (§99)
         Bao loi neu khong nap du moi tensor cua backbone.
         """
         source = (source or '').lower()
@@ -142,8 +144,21 @@ class ResNetBackbone(nn.Module):
                 return k
             src = {_strip(k): v for k, v in src.items()}
             # deconv_layers.* / final_layer.* tu bi loc boi BACKBONE_PREFIXES ben duoi
+        elif source == '3dcrowdnet':
+            # [§99] 3DCrowdNet / JOTR: dataset chi ToTensor -> anh [0, 1], khong tru mean / chia std
+            if self.resnet_type != 50:
+                raise ValueError(f"backbone_pretrained='3dcrowdnet' chi dung voi ResNet-50 (dang la {self.resnet_type})")
+            if not crowdnet_checkpoint or not os.path.isfile(crowdnet_checkpoint):
+                raise FileNotFoundError(f'Khong thay checkpoint 3DCrowdNet (MODEL.crowdnet_checkpoint): {crowdnet_checkpoint!r}')
+            ckpt = torch.load(crowdnet_checkpoint, map_location='cpu', pickle_module=_PickleShim, weights_only=False)
+            src = ckpt['network'] if isinstance(ckpt, dict) and 'network' in ckpt else ckpt
+            pre = 'module.backbone.'
+            src = {k[len(pre):]: v for k, v in src.items() if k.startswith(pre)}
+            if not src:
+                raise RuntimeError(f"Checkpoint 3DCrowdNet khong co key '{pre}*': {crowdnet_checkpoint}")
         else:
-            raise ValueError(f"backbone_pretrained khong hop le: '{source}' (chon 'spin' | 'imagenet' | 'simplebaseline')")
+            raise ValueError(f"backbone_pretrained khong hop le: '{source}' "
+                             f"(chon 'spin' | 'imagenet' | 'simplebaseline' | '3dcrowdnet')")
 
         src = {k: v for k, v in src.items() if k.startswith(BACKBONE_PREFIXES)}
         own = self.state_dict()
@@ -163,9 +178,11 @@ class ResNetBackbone(nn.Module):
                                f'lech shape {len(shape_bad)} {shape_bad[:3]}')
 
         self.load_state_dict(loaded, strict=False)
-        self.set_input_normalization(imagenet=True)
+        use_imagenet = source != '3dcrowdnet'                 # [§99] 3DCrowdNet hoc voi anh [0, 1]
+        self.set_input_normalization(imagenet=use_imagenet)
         print(f'===> Backbone ResNet-{self.resnet_type}: nap pretrain {source} '
-              f'({len(loaded)}/{len(want)} tensor), bat chuan hoa ImageNet')
+              f'({len(loaded)}/{len(want)} tensor), '
+              f'{"bat chuan hoa ImageNet" if use_imagenet else "TAT chuan hoa ImageNet (anh [0, 1])"}')
         print(f'     bn1.running_mean[:3] = {self.bn1.running_mean[:3].tolist()}')
 
     # ------------------------------------------------------------------

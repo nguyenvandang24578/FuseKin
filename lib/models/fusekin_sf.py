@@ -705,7 +705,8 @@ class SFNet(nn.Module):
             self.backbone.load_pretrained(
                 bb_src, spin_checkpoint=cfg.MODEL.get('spin_checkpoint',
                                                       'data_final/base_data/spin_model_checkpoint.pth.tar'),
-                pose2d_checkpoint=cfg.MODEL.get('pose2d_checkpoint', ''))
+                pose2d_checkpoint=cfg.MODEL.get('pose2d_checkpoint', ''),
+                crowdnet_checkpoint=cfg.MODEL.get('crowdnet_checkpoint', ''))   # [§99] chi dung khi '3dcrowdnet'
         else:
             print('[CANH BAO] SF: backbone KHONG nap pretrain -> dac trung anh ngau nhien.')
 
