@@ -574,16 +574,17 @@ def main():
         S.update({'mpjpe17_lift': float(A['err_lift'].mean()), 'mpjpe17_init': float(A['err_init'].mean()),
                   'mpjpe17_layers': A['err_layers'].mean(0).tolist()})
         all_stats.setdefault(name, {}).update(S)
-    if args.knockout:
-        for name in [s.strip() for s in args.train_sets.split(',') if s.strip()]:
-            ko, n_ko = run_knockout(name, model, dev, train=True)                 # [§102c]
-            report_knockout(f'TRAIN {name}', ko, n_ko)
-            all_stats.setdefault(f'TRAIN {name}', {})['knockout'] = ko        n = min(args.num, len(A['idx']))
+        n = min(args.num, len(A['idx']))
         e = A['err_layers'][:, -1]
         rng = np.random.RandomState(args.seed + 1)
         attn_figure(name, A, rng.choice(len(e), n, replace=False), 'ngau nhien', os.path.join(args.out_dir, f'{name}_attn_random.jpg'))
         attn_figure(name, A, np.argsort(e)[:n], 'ctx dung nhieu nhat', os.path.join(args.out_dir, f'{name}_attn_best.jpg'))
         attn_figure(name, A, np.argsort(-e)[:n], 'ctx sai nhieu nhat', os.path.join(args.out_dir, f'{name}_attn_worst.jpg'))
+    if args.knockout:
+        for name in [s.strip() for s in args.train_sets.split(',') if s.strip()]:
+            ko, n_ko = run_knockout(name, model, dev, train=True)                 # [§102c]
+            report_knockout(f'TRAIN {name}', ko, n_ko)
+            all_stats.setdefault(f'TRAIN {name}', {})['knockout'] = ko
     with open(os.path.join(args.out_dir, 'report.txt'), 'w', encoding='utf-8') as f:
         f.write('\n'.join(LOG))
     with open(os.path.join(args.out_dir, 'stats.json'), 'w', encoding='utf-8') as f:
