@@ -27,6 +27,9 @@ Ket qua: <out_dir>/static.txt, report.txt, stats.json, <set>_attn_{random,best,w
        batch va khop -> bo phan biet theo khop / mau).
      Luu y: zero 1 nhanh doi thong ke LayerNorm trong fuse_out -> so do "nhanh nay co can khong", khong phai dong gop
      cong tinh. Ket qua them vao report.txt / stats.json (khoa 'knockout'). --no_diag: bo qua A-C, chi chay D.
+     --train_sets Human36M,MuCo,MSCOCO,CrowdPose (§102c): chay D tren tap TRAIN (augmentation + 2D GT/PoseFix nhu luc
+     train, seed co dinh; moi dieu kien dung CUNG batch). GT = khop H36M hoi quy tu mesh nhan (MSCOCO / CrowdPose la
+     NeuralAnnot gia); chi tinh mau is_valid_fit = 1. "sot" = khop mask 0 cua 2D dau vao train.
 """
 import os, sys
 sys.path.append('./lib')
@@ -50,6 +53,7 @@ parser.add_argument('--out_dir', type=str, default='output/diag_sf')
 parser.add_argument('--gpu', type=str, default='0')
 parser.add_argument('--knockout', action='store_true', help='(§102) D: tat tung phan HyperGCN luc test')
 parser.add_argument('--no_diag', action='store_true', help='(§102) bo qua A-C (chi chay knock-out)')
+parser.add_argument('--train_sets', type=str, default='', help='(§102c) knock-out tren tap TRAIN, vd Human36M,MuCo')
 args = parser.parse_args()
 os.environ['CUDA_VISIBLE_DEVICES'] = args.gpu
 
@@ -449,22 +453,31 @@ def ko_conditions(L):
 
 
 @torch.no_grad()
-def run_knockout(name, model, dev):
+def run_knockout(name, model, dev, train=False):
     import types
+    import random
     from utils.img_lifter_tools import pa_errors
     sm = model.smpl_model
     L = sm.n_dec
     hgs = [st.hyper_gcn for st in sm.refine_steps]
-    cfg.DATASET.pw3d_ocpc_test_only = (args.ocpc_mode == 'test') and name in ('3dpw-oc', '3dpw-pc')
-    ds = get_test_dataset(name, None)
+    if train:
+        # [§102c] tap TRAIN: augmentation nhu luc train, seed co dinh (giong eval_img_lifter.py --train_sets)
+        from utils.jotr_dataset import get_train_dataset
+        np.random.seed(args.seed)
+        random.seed(args.seed)
+        torch.manual_seed(args.seed)
+        ds = get_train_dataset(name, None)
+    else:
+        cfg.DATASET.pw3d_ocpc_test_only = (args.ocpc_mode == 'test') and name in ('3dpw-oc', '3dpw-pc')
+        ds = get_test_dataset(name, None)
     reg = torch.as_tensor(ds.h36m_joint_regressor, dtype=torch.float32, device=dev)
-    root = int(ds.h36m_root_joint_idx)
-    ev = torch.as_tensor(ds.h36m_eval_joint, device=dev)
+    root = int(getattr(ds, 'h36m_root_joint_idx', 0))                       # H36M-17: Pelvis = 0
+    ev = torch.as_tensor(getattr(ds, 'h36m_eval_joint', (1, 2, 3, 4, 5, 6, 8, 10, 11, 12, 13, 14, 15, 16)), device=dev)
     idx = np.arange(len(ds))
     if args.max_samples and args.max_samples < len(ds):
         idx = np.sort(np.random.RandomState(args.seed).choice(len(ds), args.max_samples, replace=False))
     loader = DataLoader(Subset(ds, idx.tolist()), batch_size=args.batch_size, shuffle=False,
-                        num_workers=cfg.DATASET.workers)
+                        num_workers=cfg.DATASET.workers, worker_init_fn=lambda w: np.random.seed(args.seed + w))
     conds = ko_conditions(L)
     R = {c: defaultdict(list) for c, _ in conds}
     for hg in hgs:
@@ -475,6 +488,11 @@ def run_knockout(name, model, dev):
             img = inputs['img'].to(dev).float()
             B = img.shape[0]
             jm = inputs['joints_mask'].to(dev).float().reshape(B, 17)
+            # [§102c] train: chi mau co nhan SMPL (is_valid_fit = 1); test: moi mau
+            vm = (meta['is_valid_fit'].to(dev).float().reshape(B) > 0.5) if (train and 'is_valid_fit' in meta) \
+                else torch.ones(B, dtype=torch.bool, device=dev)
+            if not bool(vm.any()):
+                continue
             gt17 = torch.einsum('jk,bkc->bjc', reg, targets['smpl_mesh_cam'].to(dev).float())
             gt17 = gt17 - gt17[:, root:root + 1]
             gt14 = gt17[:, ev]
@@ -488,13 +506,13 @@ def run_knockout(name, model, dev):
                 for key, p17 in (('mesh', mesh17), ('ctx', out['ctx_3d'].float())):
                     p17 = p17 - p17[:, root:root + 1]
                     p14 = p17[:, ev]
-                    R[cname][f'{key}_mpjpe'].append((torch.norm(p14 - gt14, dim=-1).mean(-1) * 1000).cpu())
-                    R[cname][f'{key}_pa'].append(pa_errors(p14, gt14).cpu())
-                    ej = torch.norm(p17 - gt17, dim=-1) * 1000                                   # (B, 17)
+                    R[cname][f'{key}_mpjpe'].append((torch.norm(p14 - gt14, dim=-1).mean(-1) * 1000)[vm].cpu())
+                    R[cname][f'{key}_pa'].append(pa_errors(p14[vm], gt14[vm]).cpu())
+                    ej = torch.norm(p17 - gt17, dim=-1) * 1000 * vm[:, None]                    # (B, 17)
                     R[cname][f'{key}_err_sot'].append((ej * (jm == 0)).sum().cpu()[None])
                     R[cname][f'{key}_err_thay'].append((ej * (jm > 0)).sum().cpu()[None])
-                R[cname]['n_sot'].append((jm == 0).sum().cpu()[None])
-                R[cname]['n_thay'].append((jm > 0).sum().cpu()[None])
+                R[cname]['n_sot'].append(((jm == 0) & vm[:, None]).sum().cpu()[None])
+                R[cname]['n_thay'].append(((jm > 0) & vm[:, None]).sum().cpu()[None])
     finally:
         for hg in hgs:
             hg._ko = None
@@ -508,7 +526,7 @@ def run_knockout(name, model, dev):
             o[f'{key}_thay'] = float(d[f'{key}_err_thay'].sum() / d['n_thay'].sum().clamp_min(1))
         o['ti_le_sot'] = float(d['n_sot'].sum() / (d['n_sot'].sum() + d['n_thay'].sum()))
         out[c] = o
-    return out, len(idx)
+    return out, int(sum(len(v) for v in R['base']['mesh_mpjpe']))
 
 
 def report_knockout(name, res, n):
@@ -556,7 +574,11 @@ def main():
         S.update({'mpjpe17_lift': float(A['err_lift'].mean()), 'mpjpe17_init': float(A['err_init'].mean()),
                   'mpjpe17_layers': A['err_layers'].mean(0).tolist()})
         all_stats.setdefault(name, {}).update(S)
-        n = min(args.num, len(A['idx']))
+    if args.knockout:
+        for name in [s.strip() for s in args.train_sets.split(',') if s.strip()]:
+            ko, n_ko = run_knockout(name, model, dev, train=True)                 # [§102c]
+            report_knockout(f'TRAIN {name}', ko, n_ko)
+            all_stats.setdefault(f'TRAIN {name}', {})['knockout'] = ko        n = min(args.num, len(A['idx']))
         e = A['err_layers'][:, -1]
         rng = np.random.RandomState(args.seed + 1)
         attn_figure(name, A, rng.choice(len(e), n, replace=False), 'ngau nhien', os.path.join(args.out_dir, f'{name}_attn_random.jpg'))
