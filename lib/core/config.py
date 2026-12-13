@@ -627,6 +627,11 @@ cfg.TRAIN.sup2d_hand_label = False
 #                      is_3D == 1 thay vi B khi bat sup3d_mocap_only. Mac dinh False = nhu cu.
 cfg.TRAIN.sup2d_aux_hand = False
 cfg.TRAIN.sup_norm_valid = False
+# (2026-12-13, §103) Khi bat sup3d_mocap_only: THEM loss 3D khung xuong (ctx_3d + cac tang j17 / j3d_init) tren mau
+# MSCOCO / CrowdPose (is_3D = 0) voi nhan 3D gia NeuralAnnot (da xoay view_rot, cung quy uoc camera), trong so nay.
+# Loss mocap giu NGUYEN nhu cu (chuan hoa rieng); loss gia chuan hoa theo so mau gia. Khong dung cho mesh / SMPL /
+# JRE-r3D. 0 = tat (nhu cu). Ly do: knock-out §102d (tang L1 / nhanh part, sym co ich tren mocap, co hai tren in-the-wild).
+cfg.TRAIN.sup3d_pseudo_skel_w = 0.0
 # [2026-12-10, §92] Bo loss dinh mesh (mesh_loss) khoi tong loss / AWL (JOTR khong co loss nay). Van log gia tri.
 cfg.TRAIN.no_mesh_loss = False
 

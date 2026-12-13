@@ -1106,6 +1106,17 @@ class Student_Trainer:
             valid_joint = valid_joint * is_valid_fit[:, None]
             sup3d_only = bool(cfg.TRAIN.get('sup3d_mocap_only', False))
             norm_valid = bool(cfg.TRAIN.get('sup_norm_valid', False))
+            # [§103] loss 3D khung xuong tren mau 3D gia (is_3D = 0), chuan hoa rieng, trong so ps_skel_w
+            ps_skel_w = float(cfg.TRAIN.get('sup3d_pseudo_skel_w', 0.0)) if sup3d_only else 0.0
+            if ps_skel_w > 0.0:
+                valid_ps = valid_joint * (1.0 - meta['is_3D'].cuda().float())[:, None]
+                n_valid_ps = valid_ps.sum(-1).clamp_min(1.0)
+                n_ps_samples = ((valid_ps.sum(-1) > 0).float().sum().clamp_min(1.0)
+                                if norm_valid else float(input_image.shape[0]))
+
+                def _ps_skel(err):
+                    # err (B, 17) -> loss TB tren mau 3D gia (0 neu batch khong co mau gia)
+                    return ((err * valid_ps).sum(-1) / n_valid_ps).sum() / n_ps_samples
             if sup3d_only:
                 # [sup3d_mocap_only] loss 3D (ctx_3d, j17_layers, JRE-r3D, privileged) chi tren H36M / MuCo
                 valid_joint = valid_joint * meta['is_3D'].cuda().float()[:, None]
@@ -1150,6 +1161,8 @@ class Student_Trainer:
                 ctx_error = F.smooth_l1_loss(
                     model_output['ctx_3d'], gt_pose_input, reduction='none', beta=priv_beta).mean(-1)
                 ctx_loss = ((ctx_error * valid_joint).sum(-1) / n_valid).sum() / n_3d_samples
+                if ps_skel_w > 0.0:
+                    ctx_loss = ctx_loss + ps_skel_w * _ps_skel(ctx_error)                   # [§103]
 
             # ---------- hard loss ----------
             loss_terms = _hard_losses(self, model_output, targets, meta, gt_fit_joint_cam, fit_joint_trunc,
@@ -1225,6 +1238,8 @@ class Student_Trainer:
                     wl = gma10 ** (T10 - li)
                     e17 = F.smooth_l1_loss(j17l, gt_pose_input, reduction='none', beta=priv_beta).mean(-1)
                     l17 = ((e17 * valid_joint).sum(-1) / n_valid).sum() / n_3d_samples
+                    if ps_skel_w > 0.0:
+                        l17 = l17 + ps_skel_w * _ps_skel(e17)                                   # [§103]
                     j17_tot, j17_ws = j17_tot + wl * l17, j17_ws + wl
                 loss = loss + float(cfg.MODEL.get('v10_j17_all_w', 1.0)) * (j17_tot / j17_ws)
             # [V10 RR-FuseKin] giam sat JRE (r3D, r2D)
