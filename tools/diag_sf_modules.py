@@ -19,6 +19,14 @@ Chay (tu goc repo, can matplotlib):
   python tools/diag_sf_modules.py --cfg config/train_sf_jotrsup_fix_clean5_128k.yml \
     --ckpt experiment/sf_jotrsup_fix_clean5_128k/checkpoint/last.pth.tar --sets 3dpw,3dpw-crowd --gpu 0
 Ket qua: <out_dir>/static.txt, report.txt, stats.json, <set>_attn_{random,best,worst}.jpg
+  D. (2026-12-13, §102, --knockout) TAT tung phan HyperGCN LUC TEST (monkeypatch forward tung lop, KHONG sua model),
+     chay lai CUNG cac mau, do: ctx va mesh (MPJPE / PA 14 khop, nhu dataset.evaluate) + MPJPE17 mesh / ctx tach khop
+     detector KHONG thay (mask = 0, "khop sot") va khop THAY. Dieu kien:
+       base | hg_off_all (bo ca residual merged + FFN, giu body_tok / part_tok cho head) | hg_off_L<i> (tung tang) |
+       br_off_<bone|part|body|sym> (zero 1 nhanh truoc fuse_out, moi tang) | gate_const (cong g = TB theo kenh tren
+       batch va khop -> bo phan biet theo khop / mau).
+     Luu y: zero 1 nhanh doi thong ke LayerNorm trong fuse_out -> so do "nhanh nay co can khong", khong phai dong gop
+     cong tinh. Ket qua them vao report.txt / stats.json (khoa 'knockout'). --no_diag: bo qua A-C, chi chay D.
 """
 import os, sys
 sys.path.append('./lib')
@@ -40,6 +48,8 @@ parser.add_argument('--batch_size', type=int, default=32)
 parser.add_argument('--seed', type=int, default=0)
 parser.add_argument('--out_dir', type=str, default='output/diag_sf')
 parser.add_argument('--gpu', type=str, default='0')
+parser.add_argument('--knockout', action='store_true', help='(§102) D: tat tung phan HyperGCN luc test')
+parser.add_argument('--no_diag', action='store_true', help='(§102) bo qua A-C (chi chay knock-out)')
 args = parser.parse_args()
 os.environ['CUDA_VISIBLE_DEVICES'] = args.gpu
 
@@ -373,6 +383,152 @@ def attn_figure(name, A, sel, tag, path, h8=8, w8=8):
     print('luu', path)
 
 
+# ---------------------------------------------------------------------------------------------------------
+# D. (§102) Knock-out HyperGCN luc test
+# ---------------------------------------------------------------------------------------------------------
+KO_BRANCHES = ('bone', 'part', 'body', 'sym')
+
+
+def hg_forward_ko(hg, jt, j3d, r=None):
+    """Thay CleanHyperGCNLayer.forward cho 1 lop theo hg._ko: None (nhu cu) | 'off' | 'br_<ten>' | 'gate_const'."""
+    from models.fusekin_sf import CleanHyperGCNLayer
+    mode = getattr(hg, '_ko', None)
+    if mode is None:
+        return CleanHyperGCNLayer.forward(hg, jt, j3d, r=r)
+    if mode == 'off':
+        # bo residual (merged + FFN): token khop giu nguyen; body_tok / part_tok van tinh nhu cu cho head
+        _, body_tok, part_tok = CleanHyperGCNLayer.forward(hg, jt, j3d, r=r)
+        return jt, body_tok, part_tok
+    B, J, D = jt.shape
+    h = hg.norm_in(jt)
+    g = torch.sigmoid(hg.conf_gate(torch.cat([h, j3d.to(h.dtype)], dim=-1)))
+    if r is not None:
+        g = g * r.to(g.dtype)
+    if mode == 'gate_const':
+        g = g.mean(dim=(0, 1), keepdim=True).expand_as(g)                 # bo phan biet theo khop / mau
+    g_scalar = g.mean(dim=-1, keepdim=True)
+    hgt = h * g
+    q = hg.q_bone(hgt).reshape(B, J, hg.num_heads, hg.head_dim).transpose(1, 2)
+    k = hg.k_bone(hgt).reshape(B, J, hg.num_heads, hg.head_dim).transpose(1, 2)
+    v = hg.v_bone(hgt).reshape(B, J, hg.num_heads, hg.head_dim).transpose(1, 2)
+    sc = (q @ k.transpose(-2, -1)) * (hg.head_dim ** -0.5)
+    if r is not None:
+        sc = sc + torch.log(r[..., 0].float().clamp_min(1e-3)).to(sc.dtype)[:, None, None, :]
+    sc = sc.masked_fill(~hg.bone_mask[None, None], float('-inf'))
+    w_dyn = torch.sigmoid(hg.alpha_dyn)
+    attn = (1.0 - w_dyn) * hg.bone_adj[None, None].to(h.dtype) + w_dyn * torch.softmax(sc, dim=-1)
+    out_bone = (attn @ v).transpose(1, 2).reshape(B, J, D)
+    wp = hg.Hp_mask[None].to(h.dtype) * (g_scalar + 1e-3)
+    part_tok = torch.einsum('bje,bjd->bed', wp / wp.sum(1, keepdim=True).clamp_min(1e-6), hg.part_in(hgt))
+    part_tok = part_tok + hg.part_mlp(part_tok)
+    out_part = torch.einsum('je,bed->bjd', hg.Hp_mask.to(h.dtype) / hg.Hp_mask.sum(-1, keepdim=True).clamp_min(1.0),
+                            part_tok)
+    wb = hg.Hb_mask[None].to(h.dtype) * (g_scalar + 1e-3)
+    body_tok = torch.einsum('bje,bjd->bed', wb / wb.sum(1, keepdim=True).clamp_min(1e-6), hg.body_in(hgt))
+    body_tok = body_tok + hg.body_mlp(body_tok)
+    out_body = torch.einsum('je,bed->bjd', hg.Hb_mask.to(h.dtype) / hg.Hb_mask.sum(-1, keepdim=True).clamp_min(1.0),
+                            body_tok)
+    out_sym = hg.sym_v(hgt)[:, hg.sym_idx] * hg.sym_mask.to(h.dtype)
+    boost = 1.0 + 0.5 * (1.0 - g)
+    br = {'bone': out_bone, 'part': out_part * boost, 'body': out_body * boost, 'sym': out_sym * boost}
+    if mode.startswith('br_'):
+        br[mode[3:]] = torch.zeros_like(br[mode[3:]])
+    merged = hg.fuse_out(torch.cat([br[b] for b in KO_BRANCHES], dim=-1))
+    jt = jt + hg.gamma1 * merged
+    jt = jt + hg.gamma2 * hg.ffn(hg.norm_ffn(jt))
+    return jt, body_tok, part_tok
+
+
+def ko_conditions(L):
+    c = [('base', {})]
+    c.append(('hg_off_all', {i: 'off' for i in range(L)}))
+    c += [(f'hg_off_L{i}', {i: 'off'}) for i in range(L)]
+    c += [(f'br_off_{b}', {i: f'br_{b}' for i in range(L)}) for b in KO_BRANCHES]
+    c.append(('gate_const', {i: 'gate_const' for i in range(L)}))
+    return c
+
+
+@torch.no_grad()
+def run_knockout(name, model, dev):
+    import types
+    from utils.img_lifter_tools import pa_errors
+    sm = model.smpl_model
+    L = sm.n_dec
+    hgs = [st.hyper_gcn for st in sm.refine_steps]
+    cfg.DATASET.pw3d_ocpc_test_only = (args.ocpc_mode == 'test') and name in ('3dpw-oc', '3dpw-pc')
+    ds = get_test_dataset(name, None)
+    reg = torch.as_tensor(ds.h36m_joint_regressor, dtype=torch.float32, device=dev)
+    root = int(ds.h36m_root_joint_idx)
+    ev = torch.as_tensor(ds.h36m_eval_joint, device=dev)
+    idx = np.arange(len(ds))
+    if args.max_samples and args.max_samples < len(ds):
+        idx = np.sort(np.random.RandomState(args.seed).choice(len(ds), args.max_samples, replace=False))
+    loader = DataLoader(Subset(ds, idx.tolist()), batch_size=args.batch_size, shuffle=False,
+                        num_workers=cfg.DATASET.workers)
+    conds = ko_conditions(L)
+    R = {c: defaultdict(list) for c, _ in conds}
+    for hg in hgs:
+        hg._ko = None
+        hg.forward = types.MethodType(hg_forward_ko, hg)
+    try:
+        for inputs, targets, meta in loader:
+            img = inputs['img'].to(dev).float()
+            B = img.shape[0]
+            jm = inputs['joints_mask'].to(dev).float().reshape(B, 17)
+            gt17 = torch.einsum('jk,bkc->bjc', reg, targets['smpl_mesh_cam'].to(dev).float())
+            gt17 = gt17 - gt17[:, root:root + 1]
+            gt14 = gt17[:, ev]
+            for cname, spec in conds:
+                for i, hg in enumerate(hgs):
+                    hg._ko = spec.get(i)
+                torch.manual_seed(args.seed)                       # cung nhieu (neu co) giua cac dieu kien
+                out = model(img, inputs['joints'].to(dev).float(), is_train=False, joints_mask=jm,
+                            cam_bbox=inputs['cam_bbox'].to(dev).float())
+                mesh17 = torch.einsum('jk,bkc->bjc', reg, out['smpl_mesh_cam'].float())
+                for key, p17 in (('mesh', mesh17), ('ctx', out['ctx_3d'].float())):
+                    p17 = p17 - p17[:, root:root + 1]
+                    p14 = p17[:, ev]
+                    R[cname][f'{key}_mpjpe'].append((torch.norm(p14 - gt14, dim=-1).mean(-1) * 1000).cpu())
+                    R[cname][f'{key}_pa'].append(pa_errors(p14, gt14).cpu())
+                    ej = torch.norm(p17 - gt17, dim=-1) * 1000                                   # (B, 17)
+                    R[cname][f'{key}_err_sot'].append((ej * (jm == 0)).sum().cpu()[None])
+                    R[cname][f'{key}_err_thay'].append((ej * (jm > 0)).sum().cpu()[None])
+                R[cname]['n_sot'].append((jm == 0).sum().cpu()[None])
+                R[cname]['n_thay'].append((jm > 0).sum().cpu()[None])
+    finally:
+        for hg in hgs:
+            hg._ko = None
+            del hg.forward                                          # tra ve forward cua lop
+    out = {}
+    for c, _ in conds:
+        d = {k: torch.cat(v) for k, v in R[c].items()}
+        o = {k: float(d[k].mean()) for k in ('mesh_mpjpe', 'mesh_pa', 'ctx_mpjpe', 'ctx_pa')}
+        for key in ('mesh', 'ctx'):
+            o[f'{key}_sot'] = float(d[f'{key}_err_sot'].sum() / d['n_sot'].sum().clamp_min(1))
+            o[f'{key}_thay'] = float(d[f'{key}_err_thay'].sum() / d['n_thay'].sum().clamp_min(1))
+        o['ti_le_sot'] = float(d['n_sot'].sum() / (d['n_sot'].sum() + d['n_thay'].sum()))
+        out[c] = o
+    return out, len(idx)
+
+
+def report_knockout(name, res, n):
+    b = res['base']
+    log(f'=== D. KNOCK-OUT HyperGCN: {name} ({n} mau; 14 khop MPJPE / PA; sot / thay = MPJPE17 theo mask detector, '
+        f'ti le sot {b["ti_le_sot"] * 100:.1f}%) ===')
+    log(f'{"dieu kien":14s} | {"mesh MPJPE":>10s} {"PA":>7s} | {"ctx MPJPE":>10s} {"PA":>7s} | '
+        f'{"mesh sot":>8s} {"thay":>7s} | {"ctx sot":>8s} {"thay":>7s}')
+    keys = ('mesh_mpjpe', 'mesh_pa', 'ctx_mpjpe', 'ctx_pa', 'mesh_sot', 'mesh_thay', 'ctx_sot', 'ctx_thay')
+    for c, o in res.items():
+        if c == 'base':
+            vals = [f'{o[k]:.2f}' for k in keys]
+        else:
+            vals = [f'{o[k] - b[k]:+.2f}' for k in keys]
+        log(f'{c:14s} | {vals[0]:>10s} {vals[1]:>7s} | {vals[2]:>10s} {vals[3]:>7s} | '
+            f'{vals[4]:>8s} {vals[5]:>7s} | {vals[6]:>8s} {vals[7]:>7s}')
+    log('(dong base = gia tri tuyet doi; cac dong khac = chenh lech so voi base, + la XAU hon khi tat)')
+    log()
+
+
 def main():
     dev = torch.device('cuda')
     model = get_model(num_joint=17, embed_dim=cfg.MODEL.hpe_dim).to(dev)
@@ -383,16 +539,23 @@ def main():
     model.eval()
     os.makedirs(args.out_dir, exist_ok=True)
     sm = model.smpl_model
-    static_report(sm)
-    with open(os.path.join(args.out_dir, 'static.txt'), 'w', encoding='utf-8') as f:
-        f.write('\n'.join(LOG))
+    if not args.no_diag:
+        static_report(sm)
+        with open(os.path.join(args.out_dir, 'static.txt'), 'w', encoding='utf-8') as f:
+            f.write('\n'.join(LOG))
     all_stats = {}
     for name in [s.strip() for s in args.sets.split(',') if s.strip()]:
+        if args.knockout:
+            ko, n_ko = run_knockout(name, model, dev)
+            report_knockout(name, ko, n_ko)
+            all_stats.setdefault(name, {})['knockout'] = ko
+        if args.no_diag:
+            continue
         A, S = run_set(name, model, dev)
         report(name, A, S, sm.n_dec)
         S.update({'mpjpe17_lift': float(A['err_lift'].mean()), 'mpjpe17_init': float(A['err_init'].mean()),
                   'mpjpe17_layers': A['err_layers'].mean(0).tolist()})
-        all_stats[name] = S
+        all_stats.setdefault(name, {}).update(S)
         n = min(args.num, len(A['idx']))
         e = A['err_layers'][:, -1]
         rng = np.random.RandomState(args.seed + 1)

@@ -243,6 +243,15 @@ cfg.MODEL.pose2d_checkpoint = ''
 # 'module.backbone.*' cua ckpt['network']; anh vao RGB [0, 1] KHONG chuan hoa ImageNet (nhu 3DCrowdNet / JOTR).
 # rong = tat. Vd 'experiment/pretrained/demo_checkpoint.pth.tar'
 cfg.MODEL.crowdnet_checkpoint = ''
+# (2026-12-13, §100) Nhieu "mo ho do sau" cho pose lifter LUC TRAIN, CHI mau Human36M (lifter qua sach tren H36M:
+# MPJPE17 ~29 mm so voi test ~74-84 mm, §98). Mau duoc chon (xac suat sf_lift_noise_prob): moi xuong chi (8 xuong)
+# lat do sau ca nhanh con quanh khop cha voi xac suat sf_lift_noise_bone_p (z' = 2 z_cha - z: giu hinh chieu 2D
+# va do dai xuong), roi xoay quanh truc doc qua Pelvis goc deu trong +-sf_lift_noise_rot_deg. Ap cung phep cho lift
+# va K gia thuyet. Khong anh huong luc test. Mac dinh TAT.
+cfg.MODEL.sf_lift_noise_h36m = False
+cfg.MODEL.sf_lift_noise_prob = 0.7
+cfg.MODEL.sf_lift_noise_bone_p = 0.25
+cfg.MODEL.sf_lift_noise_rot_deg = 15.0
 cfg.MODEL.hpe_dim = 256                # chieu token fusion (embed_dim)
 cfg.MODEL.TEACHER = './experiment/teacher/checkpoint'   # checkpoint Teacher (Student KD / khoi tao)
 

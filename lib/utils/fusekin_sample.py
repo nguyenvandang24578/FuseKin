@@ -134,6 +134,9 @@ def fusekin_train_sample(ds, img, img2bb_trans, rot, do_flip, bbox, img_shape, i
         if no_fit:
             raise ValueError('jotr_pose_cache chua ho tro keep_2d_only')
         inputs['jpose'] = jpose
+    if cfg.MODEL.get('sf_lift_noise_h36m', False):
+        # [§100] 1 = mau Human36M -> model them nhieu do sau vao pose lifter luc train
+        inputs['lnoise_flag'] = np.float32(1.0 if type(ds).__name__ == 'Human36M' else 0.0)
     if cfg.MODEL.get('jotr_pose_online', False):
         # [§95b] 1 = nhan 3D cua mau nay da xoay view_rot (MSCOCO / CrowdPose) -> model co the xoay pose JOTR theo
         inputs['vrot_flag'] = np.float32(1.0 if use_view_rot else 0.0)

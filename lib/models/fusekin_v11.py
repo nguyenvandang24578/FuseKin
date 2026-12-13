@@ -10,6 +10,7 @@ lib/models/fusekin_v11.py -- FuseKin v11 / v11.2 (2026-11-25, nang cap thuan no-
     6) KinematicVPoserHead    : Dau ra VPoser goc cua V11 (giu tuong thich 100% checkpoint cu).
     7) PerJointNeuralSMPLHead : Dau ra phan cap VPoser tho + Phan du xoay 6D tung khop tren Sieu do thi SMPL-24.
 """
+import math
 import os
 
 import numpy as np
@@ -837,6 +838,38 @@ class V11Head(nn.Module):
         return result
 
 
+# [§100] 8 xuong chi (khop cha, cac khop trong nhanh con), cha truoc con: dui, cang chan, canh tay, cang tay
+_LNOISE_BONES = ((1, (2, 3)), (2, (3,)), (4, (5, 6)), (5, (6,)),
+                 (11, (12, 13)), (12, (13,)), (14, (15, 16)), (15, (16,)))
+
+
+def _lift_depth_noise(P, flag, prob, bone_p, rot_deg):
+    """[§100] P (B, M, 17, 3) root-relative (M = lift + K gia thuyet), flag (B,) 1 = mau duoc phep them nhieu.
+    Mau chon (flag & xac suat prob): moi xuong chi lat do sau nhanh con quanh khop cha voi xac suat bone_p
+    (z' = 2 z_cha - z: giu x, y -> giu hinh chieu 2D chieu yeu va do dai xuong = loi mo ho do sau that cua lifter),
+    roi xoay quanh truc y qua Pelvis goc deu +-rot_deg. Cung phep cho moi M (std giua gia thuyet khong doi)."""
+    B = P.shape[0]
+    dev, dt = P.device, P.dtype
+    sel = (flag.reshape(B).to(dev) > 0.5) & (torch.rand(B, device=dev) < float(prob))      # (B,)
+    if not bool(sel.any()):
+        return P
+    P = P.clone()
+    for par, ch in _LNOISE_BONES:
+        m = sel & (torch.rand(B, device=dev) < float(bone_p))                               # (B,)
+        if not bool(m.any()):
+            continue
+        ch = list(ch)
+        z_old = P[:, :, ch, 2]                                                              # (B, M, n)
+        z_new = 2.0 * P[:, :, par:par + 1, 2] - z_old
+        P[:, :, ch, 2] = torch.where(m[:, None, None], z_new, z_old)
+    if float(rot_deg) > 0.0:
+        ang = (torch.rand(B, device=dev, dtype=dt) * 2.0 - 1.0) * (float(rot_deg) * math.pi / 180.0) * sel.to(dt)
+        c, s = torch.cos(ang)[:, None, None], torch.sin(ang)[:, None, None]
+        x, y, z = P[..., 0], P[..., 1], P[..., 2]
+        P = torch.stack([c * x + s * z, y, -s * x + c * z], dim=-1)
+    return P - P[:, :, 0:1]
+
+
 class V11Net(nn.Module):
     """Vo boc FuseKin v11: Backbone ResNet-50 SPIN + Refiner2D/ImgLifter dong bang + V11Head."""
 
@@ -937,7 +970,7 @@ class V11Net(nn.Module):
         return pose - pose[:, 0:1], hyp - hyp[:, :, 0:1], xy[:, :N_JOINT], log_b[:, :N_JOINT]
 
     def forward(self, image, joints, is_train=True, joints_mask=None, pose_2d=None, cam_bbox=None,
-                joints30=None, joints30_mask=None, jpose=None, vrot_flag=None):
+                joints30=None, joints30_mask=None, jpose=None, vrot_flag=None, lnoise_flag=None):
         """joints30 (B, 30, 2) [-1, 1], joints30_mask (B, 30, 1) (§92, MODEL.heatmap_30): neu co -> heatmap vao backbone
         dung 30 khop SMPL nhu JOTR thay 17 khop; Refiner / lifter / token khop van dung 17 khop joints."""
         assert cam_bbox is not None, "FuseKin v11 can inputs['cam_bbox']"
@@ -954,6 +987,12 @@ class V11Net(nn.Module):
             assert joints30 is not None, "jotr_pose_online can inputs['joints30'] / ['joints30_mask']"
             jpose = jotr_online.predict(image, joints30, joints30_mask, cam_bbox, vrot_flag)
         lift, hyp, ref_xy, ref_logb = self.lift(image, p2, m, cam_bbox, jpose)
+        if self.training and lnoise_flag is not None and bool(cfg.MODEL.get('sf_lift_noise_h36m', False)):
+            # [§100] nhieu do sau cho pose lifter, chi mau H36M (lifted_joints_3d / log 'lift' la pose DA them nhieu)
+            PP = _lift_depth_noise(torch.cat([lift[:, None], hyp], dim=1), lnoise_flag,
+                                   cfg.MODEL.get('sf_lift_noise_prob', 0.7), cfg.MODEL.get('sf_lift_noise_bone_p', 0.25),
+                                   cfg.MODEL.get('sf_lift_noise_rot_deg', 15.0))
+            lift, hyp = PP[:, 0], PP[:, 1:]
         if self.training and self.joint_drop > 0:
             m = m * (torch.rand_like(m) >= self.joint_drop).float()
 
