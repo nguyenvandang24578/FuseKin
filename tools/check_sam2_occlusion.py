@@ -17,6 +17,12 @@ Cach lam (moi anh co >= --min_people nguoi):
   4. Lam lai buoc 2 voi mask GT COCO (segmentation) -> muc tran cua cach "so huu pixel" khi mask hoan hao.
      Them IoU SAM2 vs mask GT tung nguoi.
 Ket qua: <out>/report.txt, <out>/vis/*.jpg (--vis N anh; khop: xanh = dung, do = sai, xam = nen; vong = v = 1).
+  (2026-12-14) --save_crops N: voi N nguoi dau tien (>= 5 khop), cat crop 256x256 GIONG dau vao mo hinh test
+  (process_bbox is_3dpw_test -> bbox vuong x1.1, gen_trans_from_patch_cv, khong xoay / lat) va luu o <out>/crops/:
+    <anh>_<ann>.npz : img (256,256,3) uint8 BGR | sam_target, sam_others, gt_target, gt_others (256,256) uint8 0/1
+                      (others = hop mask moi nguoi khac) | kp (17,3) = x, y crop + co v COCO | cls (17,) du doan SAM2
+                      (0 thay, 1 nguoi khac che, 2 nen, -1 khong nhan)
+    <anh>_<ann>.jpg : xem nhanh [crop | SAM2 dich | SAM2 nguoi khac | GT dich | chong + khop] (mask hien trang = 1).
 
 Chay (moi truong co sam2, vd env da dung cho tools/sam_pointer_masks_3dpw.py; tu goc repo):
   python tools/check_sam2_occlusion.py --max_imgs 200 --pos all --vis 12
@@ -53,6 +59,7 @@ def parse():
     p.add_argument('--device', default='cuda')
     p.add_argument('--seed', type=int, default=0)
     p.add_argument('--vis', type=int, default=12)
+    p.add_argument('--save_crops', type=int, default=0, help='so nguoi luu crop 256 + mask nhi phan 0/1 (0 = tat)')
     p.add_argument('--out', default=osp.join(ROOT, 'output', 'check_sam2_occ'))
     return p.parse_args()
 
@@ -131,6 +138,41 @@ def save_vis(path, img, masks, anns, pred, gtv):
     cv2.imwrite(path, np.concatenate([img, over], 1))
 
 
+def crop_person(img, masks_s, masks_g, p, a, cls_p):
+    """Crop nguoi p giong dau vao mo hinh luc test; tra dict (anh + mask 0/1 + khop) va anh xem nhanh."""
+    from core.config import cfg
+    from utils.preprocessing import process_bbox, gen_trans_from_patch_cv
+    H, W = img.shape[:2]
+    bb = process_bbox(np.asarray(a['bbox'], dtype=np.float32), W, H, is_3dpw_test=True)
+    if bb is None:
+        return None, None
+    oh, ow = int(cfg.input_img_shape[0]), int(cfg.input_img_shape[1])
+    T = gen_trans_from_patch_cv(bb[0] + bb[2] / 2, bb[1] + bb[3] / 2, bb[2], bb[3], ow, oh, 1.0, 0.0)
+    warp = lambda m: cv2.warpAffine(m.astype(np.uint8), T, (ow, oh), flags=cv2.INTER_NEAREST)
+    others = lambda M: (np.delete(M, p, axis=0).any(0) if len(M) > 1 else np.zeros_like(M[0]))
+    out = {'img': cv2.warpAffine(img, T, (ow, oh), flags=cv2.INTER_LINEAR),
+           'sam_target': warp(masks_s[p]), 'sam_others': warp(others(masks_s)),
+           'gt_target': warp(masks_g[p]), 'gt_others': warp(others(masks_g))}
+    k = kps(a)
+    xy = np.concatenate([k[:, :2], np.ones((17, 1), np.float32)], 1) @ T.T
+    out['kp'] = np.concatenate([xy, k[:, 2:3]], 1).astype(np.float32)
+    out['cls'] = np.where(k[:, 2] > 0, cls_p, -1).astype(np.int8)
+    show = lambda m: cv2.cvtColor((m * 255).astype(np.uint8), cv2.COLOR_GRAY2BGR)
+    over = out['img'].copy()
+    over[out['sam_target'] > 0] = (0.5 * over[out['sam_target'] > 0] + [0, 110, 0]).astype(np.uint8)
+    over[out['sam_others'] > 0] = (0.5 * over[out['sam_others'] > 0] + [0, 0, 110]).astype(np.uint8)
+    for j in range(17):
+        if k[j, 2] == 0:
+            continue
+        c = (int(out['kp'][j, 0]), int(out['kp'][j, 1]))
+        col = {0: (60, 220, 60), 1: (40, 40, 240), 2: (160, 160, 160)}[int(cls_p[j])]
+        cv2.circle(over, c, 3, col, -1)
+        if k[j, 2] == 1:
+            cv2.circle(over, c, 6, (0, 170, 255), 1)
+    panel = np.concatenate([out['img'], show(out['sam_target']), show(out['sam_others']), show(out['gt_target']), over], 1)
+    return out, panel
+
+
 def tally(rows, idx_pred):
     """rows: list (v, pred_sam, pred_gtmask). Tra bang 2 x 3 (v=2 / v=1) x (thay / nguoi khac che / nen)."""
     t = np.zeros((2, 3), int)
@@ -166,6 +208,9 @@ def main():
     print(f'[check_sam2_occ] {len(imgs)} anh (>= {args.min_people} nguoi), pos={args.pos}, box={args.use_box}')
 
     rows, ious, per_joint = [], [], {j: [] for j in range(17)}
+    n_crop = 0
+    if args.save_crops > 0:
+        os.makedirs(osp.join(args.out, 'crops'), exist_ok=True)
     n_vis, t0 = 0, time.time()
     for n, iid in enumerate(imgs):
         info = db.loadImgs(int(iid))[0]
@@ -211,6 +256,13 @@ def main():
                 pr_p[j] = cs
             img_pred.append(pr_p)
             img_gtv.append(k[:, 2].astype(int))
+            if n_crop < args.save_crops and a['num_keypoints'] >= 5:
+                c, panel = crop_person(img, sam_m, gt_m, p, a, pr_p)
+                if c is not None:
+                    name = osp.join(args.out, 'crops', f'{int(iid)}_{a["id"]}')
+                    np.savez_compressed(name + '.npz', **c)
+                    cv2.imwrite(name + '.jpg', panel)
+                    n_crop += 1
         if n_vis < args.vis:
             save_vis(osp.join(args.out, 'vis', f'{int(iid)}.jpg'), img, sam_m, anns, img_pred, img_gtv)
             n_vis += 1
