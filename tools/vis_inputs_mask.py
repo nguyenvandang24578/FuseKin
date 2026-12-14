@@ -4,6 +4,8 @@ tools/vis_inputs_mask.py -- (2026-12-14, nguoi dung yeu cau) Ve 4 dau vao cua mo
   (3) 2D detector tren crop (OpenPose / Higher-HRNet nhu luc test) + do nhin thay theo mask
       (xanh = khop nam tren mask cua chinh nguoi do, do = ngoai mask -> bi che, rong = detector sot),
   (4) 3D tu Refiner 2D + ImgLifter DONG BANG (giong V11Net.lift: K, S cua YAML, gop 'mean'), chong 3D GT (xam).
+  (2026-12-14) O (3) them HINH CHIEU 3D lifter (dau x, chieu yeu fit vao 2D hop le) to mau theo mask; khop detector SOT
+  co dau x to + ten khop -> xem khop bi sot roi trong hay ngoai mask.
 KHONG train, KHONG dung Student. Chi nap lifter (MODEL.imglift_checkpoint cua YAML) va YOLO-seg.
 
 Chay (env FuseKin co them ultralytics; tu goc repo):
@@ -116,6 +118,23 @@ def yolo_target_mask(model, img_bgr, tight_bbox, kp_img, center):
     return m[bi], others, biou, bfr
 
 
+def wp_project(lift, j2, jm):
+    """[2026-12-14] Chieu yeu 3D lifter (17,3) xuong crop: fit s, t (binh phuong toi thieu) tu XY cua 3D sang 2D detector
+    hop le (pixel crop 256), giong y tuong SFHead.project / wp_fit. Tra (17,2) pixel crop hoac None neu < 2 khop."""
+    v = jm > 0
+    if v.sum() < 2:
+        return None
+    X, x = lift[v, :2], j2[v]
+    Xc, xc = X - X.mean(0), x - x.mean(0)
+    sc = float((Xc * xc).sum() / max((Xc ** 2).sum(), 1e-9))
+    t = x.mean(0) - sc * X.mean(0)
+    return sc * lift[:, :2] + t
+
+
+def mask_at(mask, q):
+    return bool(mask[min(max(int(round(q[1])), 0), 255), min(max(int(round(q[0])), 0), 255)])
+
+
 def draw3d(ax, P, col, lw, alpha=1.0, ls='-'):
     # he camera (x phai, y xuong, z sau) -> ve (x, z, -y)
     for a, b in BONES:
@@ -123,7 +142,7 @@ def draw3d(ax, P, col, lw, alpha=1.0, ls='-'):
         ax.plot([P[a, 0], P[b, 0]], [P[a, 2], P[b, 2]], [-P[a, 1], -P[b, 1]], color=c, lw=lw, alpha=alpha, ls=ls)
 
 
-def panel(path, title, crop_rgb, tmask, omask, j2, jm, vis, lift, gt):
+def panel(path, title, crop_rgb, tmask, omask, j2, jm, vis, lift, gt, proj):
     fig = plt.figure(figsize=(16, 4.4))
     ax = fig.add_subplot(1, 4, 1); ax.imshow(crop_rgb); ax.set_title('(1) RGB crop'); ax.axis('off')
     ax = fig.add_subplot(1, 4, 2)
@@ -138,12 +157,32 @@ def panel(path, title, crop_rgb, tmask, omask, j2, jm, vis, lift, gt):
             continue
         col = '#f5c400' if vis is None else ('#2fbf71' if vis[j] else '#ff2d55')
         ax.scatter(j2[j, 0], j2[j, 1], s=40, c=col, edgecolors='white', linewidths=1, zorder=3)
+    # [2026-12-14] hinh chieu 3D lifter (dau x): mau theo mask tai diem chieu; khop detector SOT ve x to + vien den
+    extra = ''
+    if proj is not None:
+        has_m = vis is not None
+        n_in = n_out = 0
+        for j in range(17):
+            if has_m:
+                inside = mask_at(tmask, proj[j])
+                col = '#2fbf71' if inside else '#ff2d55'
+            else:
+                col = '#f5c400'
+            big = jm[j] <= 0
+            ax.scatter(proj[j, 0], proj[j, 1], marker='x', s=90 if big else 35, c=col, linewidths=3 if big else 1.5, zorder=4)
+            if big:
+                ax.annotate(NAMES[j], (proj[j, 0], proj[j, 1]), color='black', fontsize=7, xytext=(3, 3),
+                            textcoords='offset points', backgroundcolor='white')
+                if has_m:
+                    n_in += inside; n_out += (not inside)
+        if has_m and (n_in + n_out):
+            extra = f' | khop SOT chieu 3D: {n_out} ngoai / {n_in} trong mask'
     ax.set_xlim(0, 256); ax.set_ylim(256, 0)
     if vis is None:
-        ax.set_title('(3) 2D detector | vang = khong biet (khong co mask)')
+        ax.set_title('(3) 2D (cham) + chieu 3D (x) | vang = khong biet' + extra, fontsize=9)
     else:
         n_occ = int(((jm > 0) & (~vis)).sum())
-        ax.set_title(f'(3) 2D detector | xanh thay, do ngoai mask ({n_occ})')
+        ax.set_title(f'(3) 2D (cham) + chieu 3D (x) | do ngoai mask ({n_occ}){extra}', fontsize=9)
     ax.axis('off')
     ax = fig.add_subplot(1, 4, 4, projection='3d')
     draw3d(ax, gt, '#888888', 2, alpha=0.6, ls='--')
@@ -216,7 +255,8 @@ def main():
             title = (f'{name} | ann {d["ann_id"]} | {osp.basename(osp.dirname(d["img_path"]))}/{osp.basename(d["img_path"])}'
                      f' | IoU bbox YOLO {iou:.2f} | khop 2D trong mask chon {kfr * 100:.0f}%'
                      f'{" -> KHONG CO MASK (nhin thay = khong biet)" if no_mask else ""} | khop detector sot {int((jmn <= 0).sum())}')
-            panel(osp.join(args.out, f'{name}_{d["ann_id"]}.jpg'), title, crop_rgb, tmask, omask, j2, jmn, vis, lift, gt)
+            proj = wp_project(lift, j2, jmn)
+            panel(osp.join(args.out, f'{name}_{d["ann_id"]}.jpg'), title, crop_rgb, tmask, omask, j2, jmn, vis, lift, gt, proj)
             print('luu', name, d['ann_id'])
 
 
