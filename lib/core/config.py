@@ -404,6 +404,9 @@ cfg.MODEL.sf2_e2e = False
 cfg.MODEL.hvf_e2e = False
 cfg.MODEL.sf2_fused_cam = False    # (chi mo hinh 1) fused' kieu CAU -> sua nho camera dang dong (khoi tao 0)
 cfg.MODEL.sf2_fix_iters = 0        # Head G: so vong sua theo sai lech J_mesh - j3d (moi vong 1 lan SMPL)
+# [sf_head_g] (2026-12-14, nguoi dung duyet; experiment.md §109) SF (fusekin_sf.py) dung Head G (GHead, fusekin_sf2.py)
+#   thay PhysOrderHead; so vong sua dung lai sf2_fix_iters. Mac dinh TAT (= hanh vi cu, ckpt SF cu nap duoc).
+cfg.MODEL.sf_head_g = False
 cfg.MODEL.v11_dim = 256
 cfg.MODEL.v11_enc_layers = 3
 cfg.MODEL.v11_dec_layers = 4

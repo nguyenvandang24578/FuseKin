@@ -426,7 +426,7 @@ class SFRefineStep(nn.Module):
         nn.init.zeros_(self.geom_feedback[-1].weight)
         nn.init.zeros_(self.geom_feedback[-1].bias)
 
-    def forward(self, joint_tok, j3d, r_prev=None):
+    def forward(self, joint_tok, j3d, r_prev=None, return_part=False):
         r, r_use = None, None
         if self.layer_rr:
             rp = r_prev.float().clamp(1e-3, 1.0 - 1e-3)
@@ -434,13 +434,15 @@ class SFRefineStep(nn.Module):
             r = torch.sigmoid(logit + self.rr_head(
                 torch.cat([self.rr_norm(joint_tok).float(), j3d.detach().float()], dim=-1)))   # (B, 17, 1)
             r_use = r.detach()                       # r chi hoc tu nhan (sf_rr_layer_w); khong bi loss 3D day ve 0
-        joint_tok, body_tok, _ = self.hyper_gcn(joint_tok, j3d.detach(), r=r_use)     # cong chi doc j3d (detach)
+        joint_tok, body_tok, part_tok = self.hyper_gcn(joint_tok, j3d.detach(), r=r_use)   # cong chi doc j3d (detach)
         delta = self.delta_3d_head(torch.cat([joint_tok.float(), j3d], dim=-1))
         if self.layer_rr:
             delta = (1.0 - r_use) * delta            # khop tin cay giu nguyen, khop dang ngo sua manh
         j3d = j3d + delta
         j3d = j3d - j3d[:, 0:1]
         joint_tok = joint_tok + self.geom_feedback(j3d.detach().to(joint_tok.dtype))
+        if return_part:                              # [sf_head_g] Head G can them part_tok
+            return joint_tok, body_tok, j3d, r, part_tok
         return joint_tok, body_tok, j3d, r
 
 
@@ -546,9 +548,10 @@ class SFHead(nn.Module):
     def __init__(self, dim=256, n_enc=3, n_dec=4, img_ch=2048, f16_ch=1024, vposer_ckpt='',
                  use_cam_bbox=True, proj_grad=True, use_bi_attn=True,
                  drop3d_sample=0.2, drop3d_joint=0.1, rr_corrupt_prob=0.3, n_gcn=2,
-                 gcn_mode='plain', layer_rr=False, dist_bias=False, smpl_in_fusion=True):
+                 gcn_mode='plain', layer_rr=False, dist_bias=False, smpl_in_fusion=True, head_g=False, n_fix=0):
         super().__init__()
         self.dim = int(dim)
+        self.head_g = bool(head_g)
         self.layer_rr = bool(layer_rr)
         self.n_dec = int(n_dec)
         self.use_cam_bbox = bool(use_cam_bbox)
@@ -571,7 +574,12 @@ class SFHead(nn.Module):
                                                           smpl_in_fusion=smpl_in_fusion) for _ in range(self.n_dec)])
         self.refine_steps = nn.ModuleList([SFRefineStep(dim, layer_rr=layer_rr) for _ in range(self.n_dec)])
 
-        self.head = PhysOrderHead(dim, vposer_ckpt=vposer_ckpt)
+        if self.head_g:
+            # [sf_head_g] Head G (camera fit dang dong + vong sua J_mesh - j3d); import trong ham de tranh vong import
+            from models.fusekin_sf2 import GHead
+            self.head = GHead(dim, vposer_ckpt=vposer_ckpt, n_fix=n_fix)
+        else:
+            self.head = PhysOrderHead(dim, vposer_ckpt=vposer_ckpt)
         self.vposer = self.head.vposer
 
         for m in list(self.img_enc) + [b.joint_from_img for b in self.fusion_blocks]:
@@ -631,7 +639,11 @@ class SFHead(nn.Module):
                 smpl_tok, joint_tok, smpl_pos, self.qpos3d(j3d), qpos_2d, mem2d, mpos2d, sample_feat, sample_pos,
                 xy=xy, hw=(h, w))
             j3d_in = j3d
-            joint_tok, body_tok, j3d, r_new = self.refine_steps[i](joint_tok, j3d, r_cur)
+            if self.head_g:
+                joint_tok, body_tok, j3d, r_new, part_tok = self.refine_steps[i](joint_tok, j3d, r_cur,
+                                                                                 return_part=True)
+            else:
+                joint_tok, body_tok, j3d, r_new = self.refine_steps[i](joint_tok, j3d, r_cur)
             if r_new is not None:
                 rr_layers.append(r_new[..., 0])
                 rr_j3d_in.append(j3d_in.detach())
@@ -642,18 +654,27 @@ class SFHead(nn.Module):
             last = (i == self.n_dec - 1)
             if last or is_train:
                 # GD 3: head 1 lan o tang cuoi; luc train ap phu (chung trong so) o tang giua chi de tinh loss
-                qpos_2d_new = sine_pos_pts(xy, D, h, w).to(joint_tok.dtype)
-                p_i = self.head(smpl_tok, smpl_pos, joint_tok, qpos_2d_new, body_tok, j3d, mem2d, mpos2d,
-                                wp_feat, cam_r, cam_c)
+                if self.head_g:
+                    # [sf_head_g] Head G tra thang dict da giai ma (VPoser + SMPL + camera dang dong)
+                    p_i = self.head(self, body_tok, part_tok, j3d, mem2d, mpos2d, r_cur, ref_xy, w_ref, cam_r,
+                                    cam_bbox, is_train)
+                else:
+                    qpos_2d_new = sine_pos_pts(xy, D, h, w).to(joint_tok.dtype)
+                    p_i = self.head(smpl_tok, smpl_pos, joint_tok, qpos_2d_new, body_tok, j3d, mem2d, mpos2d,
+                                    wp_feat, cam_r, cam_c)
                 if last:
                     params = p_i
                 else:
                     hist_params.append(p_i)
 
         # GD 4: VPoser + SMPL
-        result = self.head.decode(self, params, is_train=is_train, cam_bbox=cam_bbox)
-        result['refine_history'] = [self.head.decode(self, p, is_train=is_train, cam_bbox=cam_bbox)
-                                    for p in hist_params] if is_train else []
+        if self.head_g:
+            result = params                                                          # [sf_head_g] da giai ma
+            result['refine_history'] = hist_params if is_train else []
+        else:
+            result = self.head.decode(self, params, is_train=is_train, cam_bbox=cam_bbox)
+            result['refine_history'] = [self.head.decode(self, p, is_train=is_train, cam_bbox=cam_bbox)
+                                        for p in hist_params] if is_train else []
         result['ctx_3d'] = j17_layers[-1]
         result['privileged_3d'] = j17_layers[-1]
         result['lifted_joints_3d'] = lift.detach()
@@ -739,11 +760,14 @@ class SFNet(nn.Module):
             layer_rr=bool(cfg.MODEL.get('sf_layer_rr', False)),
             dist_bias=bool(cfg.MODEL.get('sf_dist_bias', False)),
             smpl_in_fusion=not bool(cfg.MODEL.get('sf_no_smpl_fusion', False)),
+            head_g=bool(cfg.MODEL.get('sf_head_g', False)),                       # [sf_head_g] §109
+            n_fix=int(cfg.MODEL.get('sf2_fix_iters', 0)),
         )
         n_par = sum(p.numel() for p in self.smpl_model.parameters() if p.requires_grad) / 1e6
         print(f'===> FuseKin SF (Skeleton-First): dim {cfg.MODEL.v11_dim} | dec {cfg.MODEL.v11_dec_layers} | '
               f'gcn {cfg.MODEL.get("sf_gcn_mode", "plain")}/{cfg.MODEL.get("sf_gcn_rounds", 2)} | '
               f'layer_rr {cfg.MODEL.get("sf_layer_rr", False)} | dist_bias {cfg.MODEL.get("sf_dist_bias", False)} | '
-              f'no_smpl_fusion {cfg.MODEL.get("sf_no_smpl_fusion", False)} | bi_attn {cfg.MODEL.get("v11_bi_attn", False)} | '
+              f'no_smpl_fusion {cfg.MODEL.get("sf_no_smpl_fusion", False)} | '
+              f'head_g {cfg.MODEL.get("sf_head_g", False)}/{cfg.MODEL.get("sf2_fix_iters", 0)} | bi_attn {cfg.MODEL.get("v11_bi_attn", False)} | '
               f'corrupt_p {cfg.MODEL.get("v11_rr_corrupt_prob", 0.3)} | drop3d ({self.drop3d_sample}, '
               f'{cfg.MODEL.get("v11_drop3d_joint", 0.1)}) | head train {n_par:.2f}M | lifter {cfg.MODEL.imglift_checkpoint}')
