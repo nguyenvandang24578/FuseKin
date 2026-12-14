@@ -77,24 +77,34 @@ def run_lifter(lifter, refiner, img, p2, jm, cam_bbox):
     return (pose - pose[:, 0:1])[0].cpu().numpy(), xy[0, :17].cpu().numpy()
 
 
-def yolo_target_mask(model, img_bgr, tight_bbox):
-    """Mask YOLO-seg (anh goc) cua nguoi khop bbox nhan nhat (IoU) + hop mask nguoi khac. Tra (target, others) bool."""
+def yolo_target_mask(model, img_bgr, tight_bbox, kp_img, center):
+    """Mask YOLO-seg (anh goc) cua nguoi dich + hop mask nguoi khac. Tra (target, others, iou, ti le khop trong mask).
+    [sua 2026-12-14] Chon instance chua NHIEU KHOP 2D DETECTOR (dau vao, anh goc) cua nguoi dich nhat; IoU bbox chi
+    de phan xu khi hoa (truoc day chi IoU -> hai nguoi sat nhau bi chon nham, vd courtyard_dancing).
+    [sua 2026-12-14, nguoi dung de xuat] Khi hoa so khop: uu tien mask co trong tam GAN TAM CROP (center, anh goc) hon,
+    roi moi den IoU bbox."""
     H, W = img_bgr.shape[:2]
     r = model(img_bgr, classes=[0], conf=0.25, imgsz=args.yolo_imgsz, retina_masks=True, verbose=False)[0]
     if r.masks is None or len(r.masks) == 0:
-        return np.zeros((H, W), bool), np.zeros((H, W), bool), 0.0
+        return np.zeros((H, W), bool), np.zeros((H, W), bool), 0.0, 0.0
     m = r.masks.data.cpu().numpy() > 0.5
     if m.shape[1:] != (H, W):
         m = np.stack([cv2.resize(x.astype(np.uint8), (W, H), interpolation=cv2.INTER_NEAREST) > 0 for x in m])
     x, y, w, h = [float(v) for v in tight_bbox]
-    best, bi = -1.0, 0
+    xs = np.clip(np.round(kp_img[:, 0]).astype(int), 0, W - 1)
+    ys = np.clip(np.round(kp_img[:, 1]).astype(int), 0, H - 1)
+    best, bi, biou, bfr = None, 0, 0.0, 0.0
     for i, (a, b, c, d) in enumerate(r.boxes.xyxy.cpu().numpy()):
         ix = max(0.0, min(x + w, c) - max(x, a)); iy = max(0.0, min(y + h, d) - max(y, b))
         iou = ix * iy / max(w * h + (c - a) * (d - b) - ix * iy, 1e-6)
-        if iou > best:
-            best, bi = iou, i
+        fr = float(m[i][ys, xs].mean()) if len(kp_img) else 0.0
+        yy, xx = np.nonzero(m[i])
+        dc = float(np.hypot(xx.mean() - center[0], yy.mean() - center[1])) if len(xx) else 1e9
+        key = (round(fr, 3), -dc, iou)                     # 1) khop trong mask, 2) gan tam crop, 3) IoU bbox
+        if best is None or key > best:
+            best, bi, biou, bfr = key, i, iou, fr
     others = np.delete(m, bi, axis=0).any(0) if len(m) > 1 else np.zeros((H, W), bool)
-    return m[bi], others, best
+    return m[bi], others, biou, bfr
 
 
 def draw3d(ax, P, col, lw, alpha=1.0, ls='-'):
@@ -164,10 +174,9 @@ def main():
                                else np.transpose(inputs['img'], (1, 2, 0)), 0, 1)
             j2 = (j[0, :, :2].cpu().numpy() + 1.0) / 2.0 * 256.0                     # [-1, 1] -> pixel crop 256
             jmn = jm[0].cpu().numpy()
-            tmask = np.zeros((256, 256), bool); omask = np.zeros((256, 256), bool); iou = float('nan')
+            tmask = np.zeros((256, 256), bool); omask = np.zeros((256, 256), bool); iou = float('nan'); kfr = float('nan')
             if ymodel is not None:
                 full = cv2.imread(d['img_path'])
-                tm, om, iou = yolo_target_mask(ymodel, full, d['tight_bbox'])
                 if 'img2bb_trans' in meta:
                     # [sua 2026-12-14] crop that cua dataset luc test: bbox tinh lai tu 2D detector (get_bbox +
                     # process_bbox), KHONG phai d['bbox'] -> dung dung ma tran crop dataset tra ve
@@ -176,6 +185,12 @@ def main():
                     x, y, w, h = [float(v) for v in d['bbox']]
                     T = gen_trans_from_patch_cv(x + w / 2, y + h / 2, w, h, 256, 256, 1.0, 0.0)
                     print('  [canh bao] meta khong co img2bb_trans -> dung bbox datalist, mask co the lech')
+                # khop 2D detector (hop le) doi tu crop ve anh goc de chon dung instance YOLO
+                Ti = cv2.invertAffineTransform(T)
+                kv = j2[jmn > 0]
+                kp_img = (np.concatenate([kv, np.ones((len(kv), 1), np.float32)], 1) @ Ti.T) if len(kv) else np.zeros((0, 2))
+                ctr = Ti @ np.array([128.0, 128.0, 1.0], np.float32)                 # tam crop -> anh goc
+                tm, om, iou, kfr = yolo_target_mask(ymodel, full, d['tight_bbox'], kp_img, ctr)
                 tmask = cv2.warpAffine(tm.astype(np.uint8), T, (256, 256), flags=cv2.INTER_NEAREST) > 0
                 omask = cv2.warpAffine(om.astype(np.uint8), T, (256, 256), flags=cv2.INTER_NEAREST) > 0
                 if args.dilate > 0:
@@ -184,7 +199,7 @@ def main():
             vis = np.array([bool(tmask[min(max(int(round(q[1])), 0), 255), min(max(int(round(q[0])), 0), 255)])
                             for q in j2]) if ymodel is not None else np.ones(17, bool)
             title = (f'{name} | ann {d["ann_id"]} | {osp.basename(osp.dirname(d["img_path"]))}/{osp.basename(d["img_path"])}'
-                     f' | IoU bbox YOLO {iou:.2f} | khop detector sot {int((jmn <= 0).sum())}')
+                     f' | IoU bbox YOLO {iou:.2f} | khop 2D trong mask chon {kfr * 100:.0f}% | khop detector sot {int((jmn <= 0).sum())}')
             panel(osp.join(args.out, f'{name}_{d["ann_id"]}.jpg'), title, crop_rgb, tmask, omask, j2, jmn, vis, lift, gt)
             print('luu', name, d['ann_id'])
 
