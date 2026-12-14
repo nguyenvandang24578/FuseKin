@@ -451,7 +451,7 @@ def main():
 
     L = []
     pr = lambda s='': (print(s), L.append(s))
-    pr(f'===== KET QUA: {len(imgs)} anh COCO train2017 (>= {args.min_people} nguoi), {len(ious)} nguoi, {len(rows)} khop co nhan; '
+    pr(f'===== KET QUA: {len(imgs)} anh COCO {args.split} (>= {args.min_people} nguoi), {len(ious)} nguoi, {len(rows)} khop co nhan; '
        f'pos={args.pos}, box={args.use_box}, cua so r={args.win}, crop_first={args.crop_first}'
        f'{f" (SAM2 tren crop {args.sam_crop_size}px, prompt bbox + diem)" if args.crop_first else ""}'
        f'{f" | seg=YOLO {args.yolo_model} (anh goc)" if args.seg == "yolo" else ""} | split={args.split} =====')
@@ -466,7 +466,7 @@ def main():
     pr(f'  -> Trong cac khop v=1, phan nam tren mask GT cua NGUOI KHAC (che do nguoi): '
        f'{tg[1, 1] / max(tg[1].sum(), 1) * 100:.1f}% (phan con lai: tu che / vat che / sat mep -> cach nay khong bat duoc)')
     pr()
-    pr('Theo khop (SAM2): ti le v=1 | recall che | precision che')
+    pr(f'Theo khop ({args.seg.upper()}): ti le v=1 | recall che | precision che')
     for j in range(17):
         r = per_joint[j]
         if not r:
