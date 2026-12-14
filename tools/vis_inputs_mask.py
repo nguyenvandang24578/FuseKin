@@ -29,6 +29,10 @@ p.add_argument('--seed', type=int, default=0)
 p.add_argument('--mask', default='yolo', choices=['yolo', 'none'])
 p.add_argument('--yolo_model', default='yolov8m-seg.pt')
 p.add_argument('--yolo_imgsz', type=int, default=1024)
+p.add_argument('--yolo_conf', type=float, default=0.10, help='(sua 2026-12-14: 0.25 -> 0.10) giu nguoi bi che, it tin cay')
+p.add_argument('--yolo_iou', type=float, default=0.90, help='nguong NMS (mac dinh ultralytics 0.7); cao = giu nguoi chong nhau')
+p.add_argument('--min_kp_in', type=float, default=0.5,
+               help='mask tot nhat chua < ti le khop 2D nay -> coi la KHONG CO MASK (do nhin thay = khong biet)')
 p.add_argument('--dilate', type=int, default=0, help='no mask nguoi dich (pixel crop 256) truoc khi xet khop')
 p.add_argument('--azim', type=float, default=-70.0, help='goc nhin 3D')
 p.add_argument('--out', default='output/vis_inputs')
@@ -84,7 +88,8 @@ def yolo_target_mask(model, img_bgr, tight_bbox, kp_img, center):
     [sua 2026-12-14, nguoi dung de xuat] Khi hoa so khop: uu tien mask co trong tam GAN TAM CROP (center, anh goc) hon,
     roi moi den IoU bbox."""
     H, W = img_bgr.shape[:2]
-    r = model(img_bgr, classes=[0], conf=0.25, imgsz=args.yolo_imgsz, retina_masks=True, verbose=False)[0]
+    r = model(img_bgr, classes=[0], conf=args.yolo_conf, iou=args.yolo_iou, imgsz=args.yolo_imgsz,
+              retina_masks=True, verbose=False)[0]
     if r.masks is None or len(r.masks) == 0:
         return np.zeros((H, W), bool), np.zeros((H, W), bool), 0.0, 0.0
     m = r.masks.data.cpu().numpy() > 0.5
@@ -103,6 +108,10 @@ def yolo_target_mask(model, img_bgr, tight_bbox, kp_img, center):
         key = (round(fr, 3), -dc, iou)                     # 1) khop trong mask, 2) gan tam crop, 3) IoU bbox
         if best is None or key > best:
             best, bi, biou, bfr = key, i, iou, fr
+    if bfr < args.min_kp_in:
+        # [sua 2026-12-14] khong instance nao chua du khop cua nguoi dich (YOLO bo sot nguoi nay) -> KHONG gan bua:
+        # target rong, moi instance la nguoi khac
+        return np.zeros((H, W), bool), m.any(0), biou, bfr
     others = np.delete(m, bi, axis=0).any(0) if len(m) > 1 else np.zeros((H, W), bool)
     return m[bi], others, biou, bfr
 
@@ -127,10 +136,15 @@ def panel(path, title, crop_rgb, tmask, omask, j2, jm, vis, lift, gt):
     for j in range(17):
         if jm[j] <= 0:
             continue
-        ax.scatter(j2[j, 0], j2[j, 1], s=40, c='#2fbf71' if vis[j] else '#ff2d55', edgecolors='white', linewidths=1, zorder=3)
+        col = '#f5c400' if vis is None else ('#2fbf71' if vis[j] else '#ff2d55')
+        ax.scatter(j2[j, 0], j2[j, 1], s=40, c=col, edgecolors='white', linewidths=1, zorder=3)
     ax.set_xlim(0, 256); ax.set_ylim(256, 0)
-    n_occ = int(((jm > 0) & (~vis)).sum())
-    ax.set_title(f'(3) 2D detector | xanh thay, do ngoai mask ({n_occ})'); ax.axis('off')
+    if vis is None:
+        ax.set_title('(3) 2D detector | vang = khong biet (khong co mask)')
+    else:
+        n_occ = int(((jm > 0) & (~vis)).sum())
+        ax.set_title(f'(3) 2D detector | xanh thay, do ngoai mask ({n_occ})')
+    ax.axis('off')
     ax = fig.add_subplot(1, 4, 4, projection='3d')
     draw3d(ax, gt, '#888888', 2, alpha=0.6, ls='--')
     draw3d(ax, lift, 'auto', 2.5)
@@ -196,10 +210,12 @@ def main():
                 if args.dilate > 0:
                     k = np.ones((2 * args.dilate + 1,) * 2, np.uint8)
                     tmask = cv2.dilate(tmask.astype(np.uint8), k) > 0
+            no_mask = ymodel is not None and not tmask.any()
             vis = np.array([bool(tmask[min(max(int(round(q[1])), 0), 255), min(max(int(round(q[0])), 0), 255)])
-                            for q in j2]) if ymodel is not None else np.ones(17, bool)
+                            for q in j2]) if (ymodel is not None and not no_mask) else None   # None = khong biet
             title = (f'{name} | ann {d["ann_id"]} | {osp.basename(osp.dirname(d["img_path"]))}/{osp.basename(d["img_path"])}'
-                     f' | IoU bbox YOLO {iou:.2f} | khop 2D trong mask chon {kfr * 100:.0f}% | khop detector sot {int((jmn <= 0).sum())}')
+                     f' | IoU bbox YOLO {iou:.2f} | khop 2D trong mask chon {kfr * 100:.0f}%'
+                     f'{" -> KHONG CO MASK (nhin thay = khong biet)" if no_mask else ""} | khop detector sot {int((jmn <= 0).sum())}')
             panel(osp.join(args.out, f'{name}_{d["ann_id"]}.jpg'), title, crop_rgb, tmask, omask, j2, jmn, vis, lift, gt)
             print('luu', name, d['ann_id'])
 
