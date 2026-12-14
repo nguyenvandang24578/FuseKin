@@ -146,6 +146,7 @@ def main():
         ymodel = YOLO(args.yolo_model)
     for name in [s.strip() for s in args.sets.split(',') if s.strip()]:
         ds = get_test_dataset(name, None)
+        ds.keep_vis_info = True                                               # giu meta img2bb_trans (phep crop that)
         pw = ds.dataset
         reg = np.asarray(ds.h36m_joint_regressor, dtype=np.float32)
         idx = np.random.RandomState(args.seed).choice(len(ds), min(args.num, len(ds)), replace=False)
@@ -167,8 +168,14 @@ def main():
             if ymodel is not None:
                 full = cv2.imread(d['img_path'])
                 tm, om, iou = yolo_target_mask(ymodel, full, d['tight_bbox'])
-                x, y, w, h = [float(v) for v in d['bbox']]
-                T = gen_trans_from_patch_cv(x + w / 2, y + h / 2, w, h, 256, 256, 1.0, 0.0)
+                if 'img2bb_trans' in meta:
+                    # [sua 2026-12-14] crop that cua dataset luc test: bbox tinh lai tu 2D detector (get_bbox +
+                    # process_bbox), KHONG phai d['bbox'] -> dung dung ma tran crop dataset tra ve
+                    T = np.asarray(meta['img2bb_trans'], dtype=np.float32).reshape(2, 3)
+                else:
+                    x, y, w, h = [float(v) for v in d['bbox']]
+                    T = gen_trans_from_patch_cv(x + w / 2, y + h / 2, w, h, 256, 256, 1.0, 0.0)
+                    print('  [canh bao] meta khong co img2bb_trans -> dung bbox datalist, mask co the lech')
                 tmask = cv2.warpAffine(tm.astype(np.uint8), T, (256, 256), flags=cv2.INTER_NEAREST) > 0
                 omask = cv2.warpAffine(om.astype(np.uint8), T, (256, 256), flags=cv2.INTER_NEAREST) > 0
                 if args.dilate > 0:
