@@ -28,6 +28,13 @@ Ket qua: <out>/report.txt, <out>/vis/*.jpg (--vis N anh; khop: xanh = dung, do =
   nguoi dich (diem duong, theo --pos) + khop nguoi khac trong crop (diem am). Nguoi khac co >= 2 khop / bbox chong lan
   crop cung duoc SAM2 tren CUNG crop (prompt bbox + khop cua ho, diem am = khop nguoi dich). Phan loai khop trong crop.
   Mask GT cat cung phep. Luu crop (--save_crops) o 256 x 256 (mask thu nho nearest).
+  (2026-12-14) --seg yolo: thay SAM2 bang YOLO-seg (ultralytics, --yolo_model, mac dinh yolov8m-seg.pt nhu yolo_seg/test.py)
+  chay tren ANH GOC (sac, du ngu canh), chi lop nguoi, retina_masks (mask o do phan giai anh goc). Ghep instance YOLO voi
+  nguoi co nhan bang Hungarian tren diem = IoU bbox + 0.5 x ti le khop co nhan nam trong mask (IoU bbox < 0.3 -> khong
+  ghep -> mask rong). Instance YOLO KHONG ghep duoc (nguoi khong co keypoint) van tinh la "nguoi khac". Crop (--save_crops)
+  cat tu ANH GOC theo dung phep crop cua mo hinh. Bo qua --crop_first / --pos.
+  CANH BAO: YOLO-seg duoc train tren mask nguoi COCO train2017 -> do tren train2017 la LAC QUAN (ro ri); dung
+  --split val2017 (neu co annotations/person_keypoints_val2017.json + images/val2017) de so cong bang.
 
 Chay (moi truong co sam2, vd env da dung cho tools/sam_pointer_masks_3dpw.py; tu goc repo):
   python tools/check_sam2_occlusion.py --max_imgs 200 --pos all --vis 12
@@ -66,6 +73,11 @@ def parse():
     p.add_argument('--vis', type=int, default=12)
     p.add_argument('--save_crops', type=int, default=0, help='so nguoi luu crop 256 + mask nhi phan 0/1 (0 = tat)')
     p.add_argument('--crop_first', action='store_true', help='crop tung nguoi TRUOC roi moi chay SAM2 tren crop')
+    p.add_argument('--seg', default='sam2', choices=['sam2', 'yolo'], help='mo hinh tao mask')
+    p.add_argument('--yolo_model', default='yolov8m-seg.pt')
+    p.add_argument('--yolo_conf', type=float, default=0.25)
+    p.add_argument('--yolo_imgsz', type=int, default=1024)
+    p.add_argument('--split', default='train2017', help='train2017 | val2017')
     p.add_argument('--sam_crop_size', type=int, default=512, help='kich thuoc crop dua vao SAM2 (luu ra 256)')
     p.add_argument('--out', default=osp.join(ROOT, 'output', 'check_sam2_occ'))
     return p.parse_args()
@@ -77,7 +89,7 @@ def load_coco(args):
     if not root:
         from core.config import cfg
         root = osp.join(cfg.DATASET.jotr_data_root, 'MSCOCO')
-    db = COCO(osp.join(root, 'annotations', 'person_keypoints_train2017.json'))
+    db = COCO(osp.join(root, 'annotations', f'person_keypoints_{args.split}.json'))
     imgs = []
     for iid in db.getImgIds():
         anns = [a for a in db.loadAnns(db.getAnnIds(imgIds=iid, iscrowd=False)) if a['num_keypoints'] >= 5]
@@ -180,6 +192,42 @@ def crop_person(img, masks_s, masks_g, p, a, cls_p):
     return out, panel
 
 
+def yolo_masks(model, img, anns, args):
+    """[seg yolo] Mask YOLO-seg tren anh goc, ghep voi nguoi co nhan. Tra (P + E, H, W) bool: P mask theo thu tu anns
+    (rong neu khong ghep), sau do E instance khong ghep (nguoi khong co nhan, van la 'nguoi khac')."""
+    from scipy.optimize import linear_sum_assignment
+    H, W = img.shape[:2]
+    r = model(img, classes=[0], conf=args.yolo_conf, imgsz=args.yolo_imgsz, retina_masks=True, verbose=False)[0]
+    P = len(anns)
+    if r.masks is None or len(r.masks) == 0:
+        return np.zeros((P, H, W), bool)
+    dm = r.masks.data.cpu().numpy() > 0.5
+    if dm.shape[1:] != (H, W):                                        # phong khi khong dung retina_masks
+        dm = np.stack([cv2.resize(m.astype(np.uint8), (W, H), interpolation=cv2.INTER_NEAREST) > 0 for m in dm])
+    db_ = r.boxes.xyxy.cpu().numpy()
+    S = np.zeros((P, len(dm)))
+    for i, a in enumerate(anns):
+        x, y, w, h = a['bbox']
+        k = kps(a)
+        k = k[k[:, 2] > 0]
+        for j, (bx0, by0, bx1, by1) in enumerate(db_):
+            ix = max(0, min(x + w, bx1) - max(x, bx0)); iy = max(0, min(y + h, by1) - max(y, by0))
+            iou = ix * iy / max(w * h + (bx1 - bx0) * (by1 - by0) - ix * iy, 1e-6)
+            if iou < 0.3:
+                continue
+            xs = np.clip(k[:, 0].astype(int), 0, W - 1); ys = np.clip(k[:, 1].astype(int), 0, H - 1)
+            S[i, j] = iou + 0.5 * (dm[j][ys, xs].mean() if len(k) else 0.0)
+    ri, ci = linear_sum_assignment(-S)
+    out = np.zeros((P, H, W), bool)
+    used = set()
+    for i, j in zip(ri, ci):
+        if S[i, j] > 0:
+            out[i] = dm[j]
+            used.add(j)
+    extra = [dm[j] for j in range(len(dm)) if j not in used]
+    return np.concatenate([out, np.stack(extra)], 0) if extra else out
+
+
 def tally(rows, idx_pred):
     """rows: list (v, pred_sam, pred_gtmask). Tra bang 2 x 3 (v=2 / v=1) x (thay / nguoi khac che / nen)."""
     t = np.zeros((2, 3), int)
@@ -216,7 +264,7 @@ def run_crop_first(args, pred, db, root, imgs):
     os.makedirs(osp.join(args.out, 'crops'), exist_ok=True)
     for n, iid in enumerate(imgs):
         info = db.loadImgs(int(iid))[0]
-        img = cv2.imread(osp.join(root, 'images', 'train2017', info['file_name']))
+        img = cv2.imread(osp.join(root, 'images', args.split, info['file_name']))
         if img is None:
             continue
         H, W = img.shape[:2]
@@ -317,9 +365,15 @@ def main():
     args = parse()
     os.makedirs(osp.join(args.out, 'vis'), exist_ok=True)
     import torch  # noqa: F401
-    from sam2.sam2_image_predictor import SAM2ImagePredictor
     from sam_pointer_masks_3dpw import choose_mask
-    pred = SAM2ImagePredictor.from_pretrained(args.sam_model, device=args.device)
+    if args.seg == 'yolo':
+        from ultralytics import YOLO
+        ymodel = YOLO(args.yolo_model)
+        pred = None
+        args.crop_first = False                                       # YOLO luon chay tren anh goc
+    else:
+        from sam2.sam2_image_predictor import SAM2ImagePredictor
+        pred = SAM2ImagePredictor.from_pretrained(args.sam_model, device=args.device)
     db, root, imgs = load_coco(args)
     print(f'[check_sam2_occ] {len(imgs)} anh (>= {args.min_people} nguoi), pos={args.pos}, box={args.use_box}')
 
@@ -335,14 +389,18 @@ def main():
     n_vis, t0 = 0, time.time()
     for n, iid in enumerate(imgs_iter):
         info = db.loadImgs(int(iid))[0]
-        img = cv2.imread(osp.join(root, 'images', 'train2017', info['file_name']))
+        img = cv2.imread(osp.join(root, 'images', args.split, info['file_name']))
         if img is None:
             print('  [bo qua] khong doc duoc', info['file_name'])
             continue
         anns = [a for a in db.loadAnns(db.getAnnIds(imgIds=int(iid), iscrowd=False)) if a['num_keypoints'] > 0]
-        pred.set_image(cv2.cvtColor(img, cv2.COLOR_BGR2RGB))
         sam_m, gt_m = [], []
-        for a in anns:
+        if args.seg == 'yolo':
+            sam_m = yolo_masks(ymodel, img, anns, args)                # (P + E, H, W): P theo anns, E nguoi khong nhan
+            gt_m = np.stack([db.annToMask(a).astype(bool) for a in anns])
+        else:
+            pred.set_image(cv2.cvtColor(img, cv2.COLOR_BGR2RGB))
+        for a in (anns if args.seg == 'sam2' else []):
             pos = prompt_pos(a, args.pos)
             neg = [q for b in anns if b is not a for q in kps(b)[kps(b)[:, 2] > 0, :2].tolist()]
             x, y, w, h = a['bbox']
@@ -360,7 +418,8 @@ def main():
                 m = masks[int(np.argmax(sc))].astype(bool)
             sam_m.append(m)
             gt_m.append(db.annToMask(a).astype(bool))
-        sam_m, gt_m = np.stack(sam_m), np.stack(gt_m)
+        if args.seg == 'sam2':
+            sam_m, gt_m = np.stack(sam_m), np.stack(gt_m)
         img_pred, img_gtv = [], []
         for p, a in enumerate(anns):
             k = kps(a)
@@ -394,13 +453,14 @@ def main():
     pr = lambda s='': (print(s), L.append(s))
     pr(f'===== KET QUA: {len(imgs)} anh COCO train2017 (>= {args.min_people} nguoi), {len(ious)} nguoi, {len(rows)} khop co nhan; '
        f'pos={args.pos}, box={args.use_box}, cua so r={args.win}, crop_first={args.crop_first}'
-       f'{f" (SAM2 tren crop {args.sam_crop_size}px, prompt bbox + diem)" if args.crop_first else ""} =====')
+       f'{f" (SAM2 tren crop {args.sam_crop_size}px, prompt bbox + diem)" if args.crop_first else ""}'
+       f'{f" | seg=YOLO {args.yolo_model} (anh goc)" if args.seg == "yolo" else ""} | split={args.split} =====')
     v = np.array([r[0] for r in rows])
     pr(f'Co COCO: v=2 (thay) {np.mean(v == 2) * 100:.1f}% | v=1 (che, gom tu che / vat che / nguoi che) {np.mean(v == 1) * 100:.1f}%')
-    pr(f'IoU mask SAM2 vs mask GT COCO: TB {np.mean(ious):.3f} | trung vi {np.median(ious):.3f} | '
+    pr(f'IoU mask {args.seg.upper()} vs mask GT COCO (nguoi khong ghep duoc = mask rong, IoU 0): TB {np.mean(ious):.3f} | trung vi {np.median(ious):.3f} | '
        f'< 0.5: {np.mean(np.array(ious) < 0.5) * 100:.1f}% so nguoi')
     pr()
-    res = {'sam2': fmt_table('So huu pixel theo MASK SAM2', tally(rows, 1), pr),
+    res = {'sam2': fmt_table(f'So huu pixel theo MASK {args.seg.upper()}', tally(rows, 1), pr),
            'gt_mask': fmt_table('So huu pixel theo MASK GT COCO (muc tran)', tally(rows, 2), pr)}
     tg = tally(rows, 2)
     pr(f'  -> Trong cac khop v=1, phan nam tren mask GT cua NGUOI KHAC (che do nguoi): '
