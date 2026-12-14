@@ -1,0 +1,186 @@
+"""
+tools/vis_inputs_mask.py -- (2026-12-14, nguoi dung yeu cau) Ve 4 dau vao cua mo hinh cho tung nguoi tren tap test 3DPW:
+  (1) anh RGB crop 256 (dung crop cua dataset), (2) mask nguoi dich (YOLO-seg tren ANH GOC roi cat cung phep crop),
+  (3) 2D detector tren crop (OpenPose / Higher-HRNet nhu luc test) + do nhin thay theo mask
+      (xanh = khop nam tren mask cua chinh nguoi do, do = ngoai mask -> bi che, rong = detector sot),
+  (4) 3D tu Refiner 2D + ImgLifter DONG BANG (giong V11Net.lift: K, S cua YAML, gop 'mean'), chong 3D GT (xam).
+KHONG train, KHONG dung Student. Chi nap lifter (MODEL.imglift_checkpoint cua YAML) va YOLO-seg.
+
+Chay (env FuseKin co them ultralytics; tu goc repo):
+  python tools/vis_inputs_mask.py --cfg config/train_sf_jotrsup_fix_no3dpw256k_128k.yml \
+      --sets 3dpw-oc,3dpw-pc,3dpw-crowd --num 6 --gpu 0
+  --mask none : bo qua YOLO (khong can ultralytics), chi ve RGB / 2D / 3D.
+Ket qua: <out>/<tap>_<ann_id>.jpg
+"""
+import argparse
+import os
+import os.path as osp
+import sys
+
+sys.path.insert(0, './lib')
+sys.path.insert(0, './')
+sys.path.insert(0, './main')
+
+p = argparse.ArgumentParser()
+p.add_argument('--cfg', required=True)
+p.add_argument('--sets', default='3dpw-oc,3dpw-pc,3dpw-crowd')
+p.add_argument('--num', type=int, default=6, help='so nguoi ngau nhien moi tap')
+p.add_argument('--seed', type=int, default=0)
+p.add_argument('--mask', default='yolo', choices=['yolo', 'none'])
+p.add_argument('--yolo_model', default='yolov8m-seg.pt')
+p.add_argument('--yolo_imgsz', type=int, default=1024)
+p.add_argument('--dilate', type=int, default=0, help='no mask nguoi dich (pixel crop 256) truoc khi xet khop')
+p.add_argument('--azim', type=float, default=-70.0, help='goc nhin 3D')
+p.add_argument('--out', default='output/vis_inputs')
+p.add_argument('--gpu', default='0')
+args = p.parse_args()
+os.environ['CUDA_VISIBLE_DEVICES'] = args.gpu
+
+import cv2  # noqa: E402
+import numpy as np  # noqa: E402
+import torch  # noqa: E402
+import matplotlib  # noqa: E402
+matplotlib.use('Agg')
+import matplotlib.pyplot as plt  # noqa: E402
+
+from core.config import cfg, update_config  # noqa: E402
+update_config(args.cfg)
+import __init_path  # noqa: F401,E402
+from utils.jotr_dataset import get_test_dataset  # noqa: E402
+from utils.preprocessing import gen_trans_from_patch_cv  # noqa: E402
+from utils.img_lifter_tools import load_img_lifter, load_frozen_refiner, refiner_inputs, lifter_det  # noqa: E402
+from models.img_lifter import ImgLifter, aggregate  # noqa: E402
+
+BONES = ((0, 1), (1, 2), (2, 3), (0, 4), (4, 5), (5, 6), (0, 7), (7, 8), (8, 9), (9, 10),
+         (8, 11), (11, 12), (12, 13), (8, 14), (14, 15), (15, 16))
+LEFT = {4, 5, 6, 11, 12, 13}
+NAMES = ('Pelvis', 'RHip', 'RKnee', 'RAnkle', 'LHip', 'LKnee', 'LAnkle', 'Torso', 'Neck', 'Nose', 'Head',
+         'LShoul', 'LElbow', 'LWrist', 'RShoul', 'RElbow', 'RWrist')
+
+
+def load_lifter(dev):
+    lifter, ck = load_img_lifter(cfg.MODEL.imglift_checkpoint, dev)
+    refiner = load_frozen_refiner(cfg.MODEL.get('imglift_refiner_checkpoint', '') or ck['refiner_ckpt'], dev)
+    return lifter, refiner
+
+
+@torch.no_grad()
+def run_lifter(lifter, refiner, img, p2, jm, cam_bbox):
+    """Giong V11Net.lift (eval): img (1,3,256,256), p2 (1,17,2) [-1,1], jm (1,17), cam_bbox (1,3) -> (17,3) met."""
+    nc = int(getattr(lifter, 'num_ctx', 0))
+    xy, log_b, f8, fj = refiner_inputs(refiner, img, p2, jm, 17 + nc)
+    cond7 = ImgLifter.make_cond7(xy, log_b, lifter_det(jm, nc), cam_bbox)
+    gen = torch.Generator(device=img.device)
+    gen.manual_seed(0)
+    hyp = lifter.sample(cond7, fj, f8, K=int(cfg.MODEL.imglift_K), S=int(cfg.MODEL.imglift_S), eta=1.0, generator=gen)
+    pose = aggregate(hyp, xy, log_b, 'mean')
+    return (pose - pose[:, 0:1])[0].cpu().numpy(), xy[0, :17].cpu().numpy()
+
+
+def yolo_target_mask(model, img_bgr, tight_bbox):
+    """Mask YOLO-seg (anh goc) cua nguoi khop bbox nhan nhat (IoU) + hop mask nguoi khac. Tra (target, others) bool."""
+    H, W = img_bgr.shape[:2]
+    r = model(img_bgr, classes=[0], conf=0.25, imgsz=args.yolo_imgsz, retina_masks=True, verbose=False)[0]
+    if r.masks is None or len(r.masks) == 0:
+        return np.zeros((H, W), bool), np.zeros((H, W), bool), 0.0
+    m = r.masks.data.cpu().numpy() > 0.5
+    if m.shape[1:] != (H, W):
+        m = np.stack([cv2.resize(x.astype(np.uint8), (W, H), interpolation=cv2.INTER_NEAREST) > 0 for x in m])
+    x, y, w, h = [float(v) for v in tight_bbox]
+    best, bi = -1.0, 0
+    for i, (a, b, c, d) in enumerate(r.boxes.xyxy.cpu().numpy()):
+        ix = max(0.0, min(x + w, c) - max(x, a)); iy = max(0.0, min(y + h, d) - max(y, b))
+        iou = ix * iy / max(w * h + (c - a) * (d - b) - ix * iy, 1e-6)
+        if iou > best:
+            best, bi = iou, i
+    others = np.delete(m, bi, axis=0).any(0) if len(m) > 1 else np.zeros((H, W), bool)
+    return m[bi], others, best
+
+
+def draw3d(ax, P, col, lw, alpha=1.0, ls='-'):
+    # he camera (x phai, y xuong, z sau) -> ve (x, z, -y)
+    for a, b in BONES:
+        c = col if col != 'auto' else ('#1f6feb' if (a in LEFT or b in LEFT) else '#d1213a')
+        ax.plot([P[a, 0], P[b, 0]], [P[a, 2], P[b, 2]], [-P[a, 1], -P[b, 1]], color=c, lw=lw, alpha=alpha, ls=ls)
+
+
+def panel(path, title, crop_rgb, tmask, omask, j2, jm, vis, lift, gt):
+    fig = plt.figure(figsize=(16, 4.4))
+    ax = fig.add_subplot(1, 4, 1); ax.imshow(crop_rgb); ax.set_title('(1) RGB crop'); ax.axis('off')
+    ax = fig.add_subplot(1, 4, 2)
+    mk = np.zeros((*tmask.shape, 3), np.float32); mk[omask] = (0.45, 0.45, 0.45); mk[tmask] = (1, 1, 1)
+    ax.imshow(mk); ax.set_title('(2) mask: trang = nguoi dich, xam = nguoi khac'); ax.axis('off')
+    ax = fig.add_subplot(1, 4, 3); ax.imshow(crop_rgb); ax.imshow(tmask, alpha=0.25, cmap='Greens')
+    for a, b in BONES:
+        if jm[a] > 0 and jm[b] > 0:
+            ax.plot(j2[[a, b], 0], j2[[a, b], 1], color='#1f6feb' if (a in LEFT or b in LEFT) else '#d1213a', lw=2)
+    for j in range(17):
+        if jm[j] <= 0:
+            continue
+        ax.scatter(j2[j, 0], j2[j, 1], s=40, c='#2fbf71' if vis[j] else '#ff2d55', edgecolors='white', linewidths=1, zorder=3)
+    ax.set_xlim(0, 256); ax.set_ylim(256, 0)
+    n_occ = int(((jm > 0) & (~vis)).sum())
+    ax.set_title(f'(3) 2D detector | xanh thay, do ngoai mask ({n_occ})'); ax.axis('off')
+    ax = fig.add_subplot(1, 4, 4, projection='3d')
+    draw3d(ax, gt, '#888888', 2, alpha=0.6, ls='--')
+    draw3d(ax, lift, 'auto', 2.5)
+    lim = 0.9
+    ax.set_xlim(-lim, lim); ax.set_ylim(-lim, lim); ax.set_zlim(-lim, lim)
+    ax.view_init(elev=12, azim=args.azim)
+    err = np.linalg.norm(lift - gt, axis=1).mean() * 1000
+    ax.set_title(f'(4) 3D lifter (mau) vs GT (xam) | MPJPE17 {err:.0f} mm')
+    ax.set_xlabel('x'); ax.set_ylabel('z (sau)'); ax.set_zlabel('-y')
+    fig.suptitle(title, fontsize=11)
+    fig.tight_layout()
+    fig.savefig(path, dpi=80)
+    plt.close(fig)
+
+
+def main():
+    os.makedirs(args.out, exist_ok=True)
+    dev = torch.device('cuda')
+    lifter, refiner = load_lifter(dev)
+    ymodel = None
+    if args.mask == 'yolo':
+        from ultralytics import YOLO
+        ymodel = YOLO(args.yolo_model)
+    for name in [s.strip() for s in args.sets.split(',') if s.strip()]:
+        ds = get_test_dataset(name, None)
+        pw = ds.dataset
+        reg = np.asarray(ds.h36m_joint_regressor, dtype=np.float32)
+        idx = np.random.RandomState(args.seed).choice(len(ds), min(args.num, len(ds)), replace=False)
+        for i in idx:
+            inputs, targets, meta = ds[int(i)]
+            d = pw.datalist[int(i)]
+            img = torch.as_tensor(inputs['img'])[None].to(dev).float()
+            j = torch.as_tensor(inputs['joints'], dtype=torch.float32)[None].to(dev)
+            jm = torch.as_tensor(inputs['joints_mask'], dtype=torch.float32).reshape(1, 17).to(dev)
+            cb = torch.as_tensor(inputs['cam_bbox'], dtype=torch.float32)[None].to(dev)
+            lift, _ = run_lifter(lifter, refiner, img, j[..., :2], jm, cb)
+            gt = reg @ np.asarray(targets['smpl_mesh_cam'], dtype=np.float32)
+            gt = gt - gt[0:1]
+            crop_rgb = np.clip(inputs['img'].permute(1, 2, 0).numpy() if torch.is_tensor(inputs['img'])
+                               else np.transpose(inputs['img'], (1, 2, 0)), 0, 1)
+            j2 = (j[0, :, :2].cpu().numpy() + 1.0) / 2.0 * 256.0                     # [-1, 1] -> pixel crop 256
+            jmn = jm[0].cpu().numpy()
+            tmask = np.zeros((256, 256), bool); omask = np.zeros((256, 256), bool); iou = float('nan')
+            if ymodel is not None:
+                full = cv2.imread(d['img_path'])
+                tm, om, iou = yolo_target_mask(ymodel, full, d['tight_bbox'])
+                x, y, w, h = [float(v) for v in d['bbox']]
+                T = gen_trans_from_patch_cv(x + w / 2, y + h / 2, w, h, 256, 256, 1.0, 0.0)
+                tmask = cv2.warpAffine(tm.astype(np.uint8), T, (256, 256), flags=cv2.INTER_NEAREST) > 0
+                omask = cv2.warpAffine(om.astype(np.uint8), T, (256, 256), flags=cv2.INTER_NEAREST) > 0
+                if args.dilate > 0:
+                    k = np.ones((2 * args.dilate + 1,) * 2, np.uint8)
+                    tmask = cv2.dilate(tmask.astype(np.uint8), k) > 0
+            vis = np.array([bool(tmask[min(max(int(round(q[1])), 0), 255), min(max(int(round(q[0])), 0), 255)])
+                            for q in j2]) if ymodel is not None else np.ones(17, bool)
+            title = (f'{name} | ann {d["ann_id"]} | {osp.basename(osp.dirname(d["img_path"]))}/{osp.basename(d["img_path"])}'
+                     f' | IoU bbox YOLO {iou:.2f} | khop detector sot {int((jmn <= 0).sum())}')
+            panel(osp.join(args.out, f'{name}_{d["ann_id"]}.jpg'), title, crop_rgb, tmask, omask, j2, jmn, vis, lift, gt)
+            print('luu', name, d['ann_id'])
+
+
+if __name__ == '__main__':
+    main()
