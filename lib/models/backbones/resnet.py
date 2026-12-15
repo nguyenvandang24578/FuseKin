@@ -186,7 +186,7 @@ class ResNetBackbone(nn.Module):
         print(f'     bn1.running_mean[:3] = {self.bn1.running_mean[:3].tolist()}')
 
     # ------------------------------------------------------------------
-    def forward(self, image, heatmap=None, return_f16=False):
+    def forward(self, image, heatmap=None, return_f16=False, return_f32=False):
         """heatmap (B, J, h, w) cung kich thuoc feature sau maxpool (chi dung khi da enable_heatmap_fusion).
         return_f16: tra them feature layer3 (stride 16)."""
         image = (image - self.input_mean) / self.input_std
@@ -196,9 +196,12 @@ class ResNetBackbone(nn.Module):
             x = x + self.heat_fuse(torch.cat([x, heatmap.to(x.dtype)], 1))
         x = self.layer1(x)
         x = self.layer2(x)
+        f32 = x                                                                     # [§113 sf_ccff] layer2 (B, 512, 32, 32)
         f16 = self.layer3(x)
         feature_map = self.layer4(f16)
         feature_token = feature_map.mean(dim=(-2, -1)).unsqueeze(1)
+        if return_f32:                                                              # [§113 sf_ccff]
+            return feature_map, feature_token, f16, f32
         if return_f16:
             return feature_map, feature_token, f16
         return feature_map, feature_token

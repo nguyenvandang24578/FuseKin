@@ -407,6 +407,12 @@ cfg.MODEL.sf2_fix_iters = 0        # Head G: so vong sua theo sai lech J_mesh - 
 # [sf_head_g] (2026-12-14, nguoi dung duyet; experiment.md §109) SF (fusekin_sf.py) dung Head G (GHead, fusekin_sf2.py)
 #   thay PhysOrderHead; so vong sua dung lai sf2_fix_iters. Mac dinh TAT (= hanh vi cu, ckpt SF cu nap duoc).
 cfg.MODEL.sf_head_g = False
+# [sf_ccff] (2026-12-16, nguoi dung duyet; experiment.md §113) tron da muc kieu CCFF (RT-DETR): mem2d sau img_enc (8x8)
+#   + layer3 (16x16) + layer2 (32x32) theo 2 chieu -> N8 thay mem2d, N16 thay F16, tang sf_ccff_n32_layer doc N32.
+#   Mac dinh TAT (= hanh vi cu, ckpt SF cu nap duoc).
+cfg.MODEL.sf_ccff = False
+cfg.MODEL.sf_ccff_n32_layer = 2     # tang GD2 lay mau N32 (32x32) thay F16
+cfg.MODEL.sf_ccff_csp_n = 2         # so conv 3x3 trong moi khoi CSP
 cfg.MODEL.v11_dim = 256
 cfg.MODEL.v11_enc_layers = 3
 cfg.MODEL.v11_dec_layers = 4

@@ -1024,6 +1024,12 @@ class V11Net(nn.Module):
         else:
             heat = make_heatmaps(p2, m, size=image.shape[-1] // 4, sigma=float(cfg.MODEL.v3_heatmap_sigma))
 
+        if getattr(self, 'ccff', False):
+            # [§113 sf_ccff] SF + CCFF: can them layer2 (32x32) cho tron da muc
+            fmap, _, f16, f32 = self.backbone(image, heatmap=heat, return_f16=True, return_f32=True)
+            return self.smpl_model(fmap, f16, p2[..., :2].float(), m, is_train=is_train,
+                                   cam_bbox=cam_bbox.float(),
+                                   lift=lift, hyp=hyp, ref_xy=ref_xy, ref_logb=ref_logb, keep_s=keep_s, f32=f32)
         fmap, _, f16 = self.backbone(image, heatmap=heat, return_f16=True)
         return self.smpl_model(fmap, f16, p2[..., :2].float(), m, is_train=is_train,
                                cam_bbox=cam_bbox.float(),

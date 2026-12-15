@@ -447,6 +447,55 @@ class SFRefineStep(nn.Module):
 
 
 # ============================================================================================================
+# [§113 sf_ccff] Tron da muc kieu CCFF (RT-DETR): tren-xuong (ngu nghia) + duoi-len (chi tiet)
+#   F5 = mem2d sau img_enc (8x8, vai tro AIFI) | F4 = f16_proj(layer3) (16x16) | C3 = layer2 (32x32, 512 kenh)
+#   -> N8 (thay mem2d), N16 (thay F16 lay mau tai khop), N32 (tang sf_ccff_n32_layer lay mau tai khop).
+#   N8 / N16 cong them dau vao (residual) -> luc dau gan duong cu.
+# ============================================================================================================
+class ConvBNAct(nn.Sequential):
+    def __init__(self, cin, cout, k=1, s=1):
+        super().__init__(nn.Conv2d(cin, cout, k, s, k // 2, bias=False), nn.BatchNorm2d(cout), nn.SiLU(inplace=True))
+
+
+class CSPBlock(nn.Module):
+    """Khoi CSP gon: 2 nhanh 1x1, nhanh 1 qua n conv 3x3, cong lai."""
+
+    def __init__(self, cin, cout, n=2):
+        super().__init__()
+        self.c1 = ConvBNAct(cin, cout, 1)
+        self.c2 = ConvBNAct(cin, cout, 1)
+        self.m = nn.Sequential(*[ConvBNAct(cout, cout, 3) for _ in range(int(n))])
+
+    def forward(self, x):
+        return self.m(self.c1(x)) + self.c2(x)
+
+
+class CCFF(nn.Module):
+    def __init__(self, dim, c32=512, n=2):
+        super().__init__()
+        self.lat32 = ConvBNAct(c32, dim, 1)
+        self.lat5 = ConvBNAct(dim, dim, 1)
+        self.td16 = CSPBlock(2 * dim, dim, n)
+        self.lat4 = ConvBNAct(dim, dim, 1)
+        self.td32 = CSPBlock(2 * dim, dim, n)
+        self.down32 = ConvBNAct(dim, dim, 3, 2)
+        self.bu16 = CSPBlock(2 * dim, dim, n)
+        self.down16 = ConvBNAct(dim, dim, 3, 2)
+        self.bu8 = CSPBlock(2 * dim, dim, n)
+
+    def forward(self, f5, f4, c3):
+        """f5 (B, D, 8, 8), f4 (B, D, 16, 16), c3 (B, 512, 32, 32) -> n8, n16, n32 (B, D, *)."""
+        f5, f4, c3 = f5.float(), f4.float(), c3.float()
+        t5 = self.lat5(f5)
+        p4 = self.td16(torch.cat([F.interpolate(t5, size=f4.shape[-2:], mode='nearest'), f4], 1))     # tren -> xuong
+        t4 = self.lat4(p4)
+        n32 = self.td32(torch.cat([F.interpolate(t4, size=c3.shape[-2:], mode='nearest'), self.lat32(c3)], 1))
+        n16 = self.bu16(torch.cat([self.down32(n32), t4], 1))                                         # duoi -> len
+        n8 = self.bu8(torch.cat([self.down16(n16), t5], 1))
+        return n8 + f5, n16 + f4, n32
+
+
+# ============================================================================================================
 # GD 3: Head SMPL phan tach theo thu tu vat ly (1 lan; luc train ap phu o tang giua)
 # ============================================================================================================
 class PhysOrderHead(nn.Module):
@@ -548,7 +597,8 @@ class SFHead(nn.Module):
     def __init__(self, dim=256, n_enc=3, n_dec=4, img_ch=2048, f16_ch=1024, vposer_ckpt='',
                  use_cam_bbox=True, proj_grad=True, use_bi_attn=True,
                  drop3d_sample=0.2, drop3d_joint=0.1, rr_corrupt_prob=0.3, n_gcn=2,
-                 gcn_mode='plain', layer_rr=False, dist_bias=False, smpl_in_fusion=True, head_g=False, n_fix=0):
+                 gcn_mode='plain', layer_rr=False, dist_bias=False, smpl_in_fusion=True, head_g=False, n_fix=0,
+                 ccff=False, ccff_n32_layer=2, ccff_csp_n=2):
         super().__init__()
         self.dim = int(dim)
         self.head_g = bool(head_g)
@@ -561,6 +611,11 @@ class SFHead(nn.Module):
         self.img_enc = nn.ModuleList([EncLayer(dim) for _ in range(int(n_enc))])
         self.f16_proj = nn.Conv2d(f16_ch, dim, 1)
         self.f16_sampler = F16Sampler(dim)
+        self.ccff = bool(ccff)
+        self.ccff_n32_layer = int(ccff_n32_layer)
+        if self.ccff:                                                               # [§113 sf_ccff]
+            self.ccff_mod = CCFF(dim, c32=512, n=ccff_csp_n)
+            self.f32_sampler = F16Sampler(dim)                                       # lay mau N32 tai khop
         self.cam_embed = CLIFFCamEmbed(dim) if self.use_cam_bbox else None
 
         self.stage1 = SkeletonFirst(dim, drop3d_sample=drop3d_sample, drop3d_joint=drop3d_joint,
@@ -605,12 +660,19 @@ class SFHead(nn.Module):
         return self.joint_qpos.weight[None] + self.pos3d_mlp(j3d.detach().float())
 
     def forward(self, fmap, f16, op_xy, op_mask, is_train=True, cam_bbox=None,
-                lift=None, hyp=None, ref_xy=None, ref_logb=None, keep_s=None):
+                lift=None, hyp=None, ref_xy=None, ref_logb=None, keep_s=None, f32=None):
         assert lift is not None and hyp is not None and ref_xy is not None and ref_logb is not None
         B, _, h, w = fmap.shape
         D = self.dim
 
         mem2d, mpos2d, f16_feat = self.encode_image(fmap, f16)
+        f32_feat = None
+        if self.ccff:
+            # [§113 sf_ccff] mem2d (B, 64, D) -> (B, D, h, w) -> CCFF -> N8 thay mem2d, N16 thay F16, N32 moi
+            assert f32 is not None, 'sf_ccff can layer2 (f32) tu backbone'
+            n8, n16, f32_feat = self.ccff_mod(mem2d.transpose(1, 2).reshape(B, D, h, w), f16_feat, f32)
+            mem2d = n8.flatten(2).transpose(1, 2).to(mem2d.dtype)
+            f16_feat = n16.to(f16_feat.dtype)
         if self.cam_embed is not None:
             assert cam_bbox is not None, 'v10_cam_bbox can cam_bbox (B, 3)'
             cam_j, cam_r, cam_c = self.cam_embed(cam_bbox, fmap.dtype)
@@ -633,7 +695,10 @@ class SFHead(nn.Module):
         rr_layers, rr_j3d_in = [], []
         params = None
         for i in range(self.n_dec):
-            sample_feat, sample_pos = self.f16_sampler(f16_feat, (xy + 1.0) * 0.5)  # F16 tai chieu_2D(j3d)
+            if self.ccff and i == self.ccff_n32_layer:
+                sample_feat, sample_pos = self.f32_sampler(f32_feat, (xy + 1.0) * 0.5)   # [§113] N32 tai chieu_2D(j3d)
+            else:
+                sample_feat, sample_pos = self.f16_sampler(f16_feat, (xy + 1.0) * 0.5)  # F16 tai chieu_2D(j3d)
             qpos_2d = sine_pos_pts(xy, D, h, w).to(joint_tok.dtype)
             smpl_tok, joint_tok, mem2d = self.fusion_blocks[i](
                 smpl_tok, joint_tok, smpl_pos, self.qpos3d(j3d), qpos_2d, mem2d, mpos2d, sample_feat, sample_pos,
@@ -762,12 +827,17 @@ class SFNet(nn.Module):
             smpl_in_fusion=not bool(cfg.MODEL.get('sf_no_smpl_fusion', False)),
             head_g=bool(cfg.MODEL.get('sf_head_g', False)),                       # [sf_head_g] §109
             n_fix=int(cfg.MODEL.get('sf2_fix_iters', 0)),
+            ccff=bool(cfg.MODEL.get('sf_ccff', False)),                             # [§113]
+            ccff_n32_layer=int(cfg.MODEL.get('sf_ccff_n32_layer', 2)),
+            ccff_csp_n=int(cfg.MODEL.get('sf_ccff_csp_n', 2)),
         )
+        self.ccff = bool(cfg.MODEL.get('sf_ccff', False))                           # [§113] V11Net.forward doc co nay
         n_par = sum(p.numel() for p in self.smpl_model.parameters() if p.requires_grad) / 1e6
         print(f'===> FuseKin SF (Skeleton-First): dim {cfg.MODEL.v11_dim} | dec {cfg.MODEL.v11_dec_layers} | '
               f'gcn {cfg.MODEL.get("sf_gcn_mode", "plain")}/{cfg.MODEL.get("sf_gcn_rounds", 2)} | '
               f'layer_rr {cfg.MODEL.get("sf_layer_rr", False)} | dist_bias {cfg.MODEL.get("sf_dist_bias", False)} | '
               f'no_smpl_fusion {cfg.MODEL.get("sf_no_smpl_fusion", False)} | '
-              f'head_g {cfg.MODEL.get("sf_head_g", False)}/{cfg.MODEL.get("sf2_fix_iters", 0)} | bi_attn {cfg.MODEL.get("v11_bi_attn", False)} | '
+              f'head_g {cfg.MODEL.get("sf_head_g", False)}/{cfg.MODEL.get("sf2_fix_iters", 0)} | '
+              f'ccff {cfg.MODEL.get("sf_ccff", False)}/L{cfg.MODEL.get("sf_ccff_n32_layer", 2)} | bi_attn {cfg.MODEL.get("v11_bi_attn", False)} | '
               f'corrupt_p {cfg.MODEL.get("v11_rr_corrupt_prob", 0.3)} | drop3d ({self.drop3d_sample}, '
               f'{cfg.MODEL.get("v11_drop3d_joint", 0.1)}) | head train {n_par:.2f}M | lifter {cfg.MODEL.imglift_checkpoint}')
