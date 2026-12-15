@@ -36,6 +36,9 @@ Ket qua: <out_dir>/static.txt, report.txt, stats.json, <set>_attn_{random,best,w
        sai; luong mem2d that van duoc bi-attn cap nhat cho head) | img_shuffle_head (chi mem2d head doc bi tron;
        chi PhysOrderHead) | ca_off_all / ca_off_L<i> (bo cross-attn joint_from_img, giu self-attn / FFN / HyperGCN).
      Thu tu mau duoc xao (seed) de batch tron nhieu sequence. Cung bang do nhu D. Dung voi --sets / --train_sets.
+  D3. (2026-12-16, §115, --gd1_ko) Phan sua j3d cua GD1 co ich khong (dung chung vong lap D2):
+       base | gd1_delta0 (delta_init = 0 -> j3d_init = lift, token GD1 cung tinh tu lift) |
+       gd1_j3d_lift (giu token GD1 nhu cu, CHI thay j3d_init = lift cho GD2).
 """
 import os, sys
 sys.path.append('./lib')
@@ -61,6 +64,7 @@ parser.add_argument('--knockout', action='store_true', help='(§102) D: tat tung
 parser.add_argument('--no_diag', action='store_true', help='(§102) bo qua A-C (chi chay knock-out)')
 parser.add_argument('--train_sets', type=str, default='', help='(§102c) knock-out tren tap TRAIN, vd Human36M,MuCo')
 parser.add_argument('--img_ko', action='store_true', help='(§112) D2: tron anh giua cac mau / tat cross-attn luc test')
+parser.add_argument('--gd1_ko', action='store_true', help='(§115) D3: bo phan sua j3d cua GD1 luc test')
 args = parser.parse_args()
 os.environ['CUDA_VISIBLE_DEVICES'] = args.gpu
 
@@ -539,7 +543,7 @@ def run_knockout(name, model, dev, train=False):
 # ---------------------------------------------------------------------------------------------------------
 # D2. (§112) Anh co ich khong: tron anh / tat cross-attn luc test
 # ---------------------------------------------------------------------------------------------------------
-IMG = {'mode': None, 'perm': None, 'ca_off': set()}
+IMG = {'mode': None, 'perm': None, 'ca_off': set(), 'gd1': None}
 
 
 def dec_forward_ko(layer, tgt, qpos_sa, qpos_ca, mem, mpos, ca_mask=None):
@@ -573,7 +577,7 @@ IMG_CONDS = ('base', 'img_shuffle_all', 'img_shuffle_gd2', 'img_shuffle_head', '
 
 
 @torch.no_grad()
-def run_img_ko(name, model, dev, train=False):
+def run_img_ko(name, model, dev, train=False, gd1=False):
     import types
     import random
     from utils.img_lifter_tools import pa_errors
@@ -584,6 +588,8 @@ def run_img_ko(name, model, dev, train=False):
     head_ok = isinstance(sm.head, PhysOrderHead)
     if not head_ok:
         conds.remove('img_shuffle_head')
+    if gd1:                                                                   # [§115] D3
+        conds = ['base', 'gd1_delta0', 'gd1_j3d_lift']
     if train:
         from utils.jotr_dataset import get_train_dataset
         np.random.seed(args.seed)
@@ -621,6 +627,17 @@ def run_img_ko(name, model, dev, train=False):
 
     sm.encode_image = enc_img
     sm.head.forward = head_img
+    # [§115] D3: delta_init = 0, hoac thay j3d_init = lift (giu token) bang forward hook
+    hk_delta = sm.stage1.delta_init.register_forward_hook(
+        lambda m, a, o: torch.zeros_like(o) if IMG['gd1'] == 'delta0' else None)
+
+    def _swap_j3d(m, a, o):
+        if IMG['gd1'] != 'j3d_lift':
+            return None
+        j3d_init, joint_tok, aux = o
+        lf = (aux['lift_used'].float() * aux['keep3d'].float()).to(j3d_init.dtype)
+        return lf - lf[:, 0:1], joint_tok, aux
+    hk_swap = sm.stage1.register_forward_hook(_swap_j3d)
     for i, blk in enumerate(sm.fusion_blocks):
         blk.forward = types.MethodType(fusion_forward_img, blk)
         blk.joint_from_img._li = i
@@ -642,6 +659,7 @@ def run_img_ko(name, model, dev, train=False):
             gt14 = gt17[:, ev]
             for cname in conds:
                 IMG['mode'] = {'img_shuffle_all': 'all', 'img_shuffle_gd2': 'gd2', 'img_shuffle_head': 'head'}.get(cname)
+                IMG['gd1'] = {'gd1_delta0': 'delta0', 'gd1_j3d_lift': 'j3d_lift'}.get(cname)
                 IMG['ca_off'] = set(range(L)) if cname == 'ca_off_all' else (
                     {int(cname[-1])} if cname.startswith('ca_off_L') else set())
                 torch.manual_seed(args.seed)
@@ -659,7 +677,9 @@ def run_img_ko(name, model, dev, train=False):
                 R[cname]['n_sot'].append(((jm == 0) & vm[:, None]).sum().cpu()[None])
                 R[cname]['n_thay'].append(((jm > 0) & vm[:, None]).sum().cpu()[None])
     finally:
-        IMG.update({'mode': None, 'perm': None, 'ca_off': set()})
+        IMG.update({'mode': None, 'perm': None, 'ca_off': set(), 'gd1': None})
+        hk_delta.remove()
+        hk_swap.remove()
         del sm.encode_image
         del sm.head.forward
         for blk in sm.fusion_blocks:
@@ -711,6 +731,10 @@ def main():
             f.write('\n'.join(LOG))
     all_stats = {}
     for name in [s.strip() for s in args.sets.split(',') if s.strip()]:
+        if args.gd1_ko:                                                             # [§115]
+            g1, n_g1 = run_img_ko(name, model, dev, gd1=True)
+            report_knockout(name, g1, n_g1, title='D3 PHAN SUA j3d CUA GD1')
+            all_stats.setdefault(name, {})['gd1_ko'] = g1
         if args.img_ko:                                                             # [§112]
             ik, n_ik = run_img_ko(name, model, dev)
             report_knockout(name, ik, n_ik, title='D2 ANH CO ICH KHONG (tron anh / tat cross-attn)')
@@ -732,6 +756,11 @@ def main():
         attn_figure(name, A, rng.choice(len(e), n, replace=False), 'ngau nhien', os.path.join(args.out_dir, f'{name}_attn_random.jpg'))
         attn_figure(name, A, np.argsort(e)[:n], 'ctx dung nhieu nhat', os.path.join(args.out_dir, f'{name}_attn_best.jpg'))
         attn_figure(name, A, np.argsort(-e)[:n], 'ctx sai nhieu nhat', os.path.join(args.out_dir, f'{name}_attn_worst.jpg'))
+    if args.gd1_ko:                                                                 # [§115] tap TRAIN
+        for name in [s.strip() for s in args.train_sets.split(',') if s.strip()]:
+            g1, n_g1 = run_img_ko(name, model, dev, train=True, gd1=True)
+            report_knockout(f'TRAIN {name}', g1, n_g1, title='D3 PHAN SUA j3d CUA GD1')
+            all_stats.setdefault(f'TRAIN {name}', {})['gd1_ko'] = g1
     if args.img_ko:                                                                 # [§112] tap TRAIN
         for name in [s.strip() for s in args.train_sets.split(',') if s.strip()]:
             ik, n_ik = run_img_ko(name, model, dev, train=True)
