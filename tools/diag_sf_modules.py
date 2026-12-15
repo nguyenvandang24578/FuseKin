@@ -30,6 +30,12 @@ Ket qua: <out_dir>/static.txt, report.txt, stats.json, <set>_attn_{random,best,w
      --train_sets Human36M,MuCo,MSCOCO,CrowdPose (§102c): chay D tren tap TRAIN (augmentation + 2D GT/PoseFix nhu luc
      train, seed co dinh; moi dieu kien dung CUNG batch). GT = khop H36M hoi quy tu mesh nhan (MSCOCO / CrowdPose la
      NeuralAnnot gia); chi tinh mau is_valid_fit = 1. "sot" = khop mask 0 cua 2D dau vao train.
+  D2. (2026-12-16, §112, --img_ko) Anh co ich khong: TRON anh giua cac mau trong batch (hoan vi lech B/2, anh that
+     nhung KHONG khop nguoi dang xet -> khong lech phan phoi nhu dat = 0) hoac TAT cross-attn khop <- anh. Dieu kien:
+       base | img_shuffle_all (mem2d + F16 sai anh cho ca GD2 va head) | img_shuffle_gd2 (chi cross-attn GD2 doc anh
+       sai; luong mem2d that van duoc bi-attn cap nhat cho head) | img_shuffle_head (chi mem2d head doc bi tron;
+       chi PhysOrderHead) | ca_off_all / ca_off_L<i> (bo cross-attn joint_from_img, giu self-attn / FFN / HyperGCN).
+     Thu tu mau duoc xao (seed) de batch tron nhieu sequence. Cung bang do nhu D. Dung voi --sets / --train_sets.
 """
 import os, sys
 sys.path.append('./lib')
@@ -54,6 +60,7 @@ parser.add_argument('--gpu', type=str, default='0')
 parser.add_argument('--knockout', action='store_true', help='(§102) D: tat tung phan HyperGCN luc test')
 parser.add_argument('--no_diag', action='store_true', help='(§102) bo qua A-C (chi chay knock-out)')
 parser.add_argument('--train_sets', type=str, default='', help='(§102c) knock-out tren tap TRAIN, vd Human36M,MuCo')
+parser.add_argument('--img_ko', action='store_true', help='(§112) D2: tron anh giua cac mau / tat cross-attn luc test')
 args = parser.parse_args()
 os.environ['CUDA_VISIBLE_DEVICES'] = args.gpu
 
@@ -529,9 +536,150 @@ def run_knockout(name, model, dev, train=False):
     return out, int(sum(len(v) for v in R['base']['mesh_mpjpe']))
 
 
-def report_knockout(name, res, n):
+# ---------------------------------------------------------------------------------------------------------
+# D2. (§112) Anh co ich khong: tron anh / tat cross-attn luc test
+# ---------------------------------------------------------------------------------------------------------
+IMG = {'mode': None, 'perm': None, 'ca_off': set()}
+
+
+def dec_forward_ko(layer, tgt, qpos_sa, qpos_ca, mem, mpos, ca_mask=None):
+    """Thay DecLayer2.forward cua 1 tang: neu tang nay trong IMG['ca_off'] -> bo cross-attn (giu n2 de cung duong chuan hoa)."""
+    from models.fusekin_sf import DecLayer2
+    if getattr(layer, '_li', -1) not in IMG['ca_off']:
+        return DecLayer2.forward(layer, tgt, qpos_sa, qpos_ca, mem, mpos, ca_mask=ca_mask)
+    q = k = tgt + qpos_sa
+    tgt = layer.n1(tgt + layer.d1(layer.sa(q, k, tgt, need_weights=False)[0]))
+    tgt = layer.n2(tgt)
+    tgt = layer.n3(tgt + layer.d3(layer.l2(layer.d0(F.relu(layer.l1(tgt))))))
+    return tgt
+
+
+def fusion_forward_img(blk, smpl_tok, joint_tok, smpl_pos, qpos_3d, qpos_2d, mem2d, mpos2d, sample_feat, sample_pos,
+                       xy=None, hw=None):
+    """Thay SFFusionBlock.forward: img_shuffle_gd2 -> cross-attn doc mem2d / F16 cua mau KHAC; luong mem2d that van
+    duoc bi-attn cap nhat bang token khop moi (de head doc anh dung)."""
+    from models.fusekin_sf import SFFusionBlock
+    if IMG['mode'] != 'gd2':
+        return SFFusionBlock.forward(blk, smpl_tok, joint_tok, smpl_pos, qpos_3d, qpos_2d, mem2d, mpos2d,
+                                     sample_feat, sample_pos, xy=xy, hw=hw)
+    p = IMG['perm']
+    s_o, j_o, _ = SFFusionBlock.forward(blk, smpl_tok, joint_tok, smpl_pos, qpos_3d, qpos_2d, mem2d[p], mpos2d,
+                                        sample_feat[p], sample_pos, xy=xy, hw=hw)
+    mem_true = blk.img_from_joint(mem2d, mpos2d, j_o, qpos_2d) if blk.use_bi_attn else mem2d
+    return s_o, j_o, mem_true
+
+
+IMG_CONDS = ('base', 'img_shuffle_all', 'img_shuffle_gd2', 'img_shuffle_head', 'ca_off_all')
+
+
+@torch.no_grad()
+def run_img_ko(name, model, dev, train=False):
+    import types
+    import random
+    from utils.img_lifter_tools import pa_errors
+    from models.fusekin_sf import PhysOrderHead
+    sm = model.smpl_model
+    L = sm.n_dec
+    conds = list(IMG_CONDS) + [f'ca_off_L{i}' for i in range(L)]
+    head_ok = isinstance(sm.head, PhysOrderHead)
+    if not head_ok:
+        conds.remove('img_shuffle_head')
+    if train:
+        from utils.jotr_dataset import get_train_dataset
+        np.random.seed(args.seed)
+        random.seed(args.seed)
+        torch.manual_seed(args.seed)
+        ds = get_train_dataset(name, None)
+    else:
+        cfg.DATASET.pw3d_ocpc_test_only = (args.ocpc_mode == 'test') and name in ('3dpw-oc', '3dpw-pc')
+        ds = get_test_dataset(name, None)
+    reg = torch.as_tensor(ds.h36m_joint_regressor, dtype=torch.float32, device=dev)
+    root = int(getattr(ds, 'h36m_root_joint_idx', 0))
+    ev = torch.as_tensor(getattr(ds, 'h36m_eval_joint', (1, 2, 3, 4, 5, 6, 8, 10, 11, 12, 13, 14, 15, 16)), device=dev)
+    idx = np.arange(len(ds))
+    if args.max_samples and args.max_samples < len(ds):
+        idx = np.sort(np.random.RandomState(args.seed).choice(len(ds), args.max_samples, replace=False))
+    idx = np.random.RandomState(args.seed + 7).permutation(idx)          # xao: batch tron nhieu sequence / nguoi
+    loader = DataLoader(Subset(ds, idx.tolist()), batch_size=args.batch_size, shuffle=False,
+                        num_workers=cfg.DATASET.workers, worker_init_fn=lambda w: np.random.seed(args.seed + w))
+    R = {c: defaultdict(list) for c in conds}
+    enc_cls = type(sm).encode_image
+    head_cls = type(sm.head).forward
+
+    def enc_img(fmap, f16):
+        mem2d, mpos2d, f16_feat = enc_cls(sm, fmap, f16)
+        if IMG['mode'] == 'all':
+            p = IMG['perm']
+            return mem2d[p], mpos2d, f16_feat[p]
+        return mem2d, mpos2d, f16_feat
+
+    def head_img(*a, **k):
+        if IMG['mode'] == 'head':
+            a = list(a)
+            a[6] = a[6][IMG['perm']]                                      # mem2d (PhysOrderHead.forward doi so thu 7)
+        return head_cls(sm.head, *a, **k)
+
+    sm.encode_image = enc_img
+    sm.head.forward = head_img
+    for i, blk in enumerate(sm.fusion_blocks):
+        blk.forward = types.MethodType(fusion_forward_img, blk)
+        blk.joint_from_img._li = i
+        blk.joint_from_img.forward = types.MethodType(dec_forward_ko, blk.joint_from_img)
+    try:
+        for inputs, targets, meta in loader:
+            img = inputs['img'].to(dev).float()
+            B = img.shape[0]
+            if B < 2:
+                continue
+            IMG['perm'] = torch.roll(torch.arange(B, device=dev), shifts=B // 2)
+            jm = inputs['joints_mask'].to(dev).float().reshape(B, 17)
+            vm = (meta['is_valid_fit'].to(dev).float().reshape(B) > 0.5) if (train and 'is_valid_fit' in meta) \
+                else torch.ones(B, dtype=torch.bool, device=dev)
+            if not bool(vm.any()):
+                continue
+            gt17 = torch.einsum('jk,bkc->bjc', reg, targets['smpl_mesh_cam'].to(dev).float())
+            gt17 = gt17 - gt17[:, root:root + 1]
+            gt14 = gt17[:, ev]
+            for cname in conds:
+                IMG['mode'] = {'img_shuffle_all': 'all', 'img_shuffle_gd2': 'gd2', 'img_shuffle_head': 'head'}.get(cname)
+                IMG['ca_off'] = set(range(L)) if cname == 'ca_off_all' else (
+                    {int(cname[-1])} if cname.startswith('ca_off_L') else set())
+                torch.manual_seed(args.seed)
+                out = model(img, inputs['joints'].to(dev).float(), is_train=False, joints_mask=jm,
+                            cam_bbox=inputs['cam_bbox'].to(dev).float())
+                mesh17 = torch.einsum('jk,bkc->bjc', reg, out['smpl_mesh_cam'].float())
+                for key, p17 in (('mesh', mesh17), ('ctx', out['ctx_3d'].float())):
+                    p17 = p17 - p17[:, root:root + 1]
+                    p14 = p17[:, ev]
+                    R[cname][f'{key}_mpjpe'].append((torch.norm(p14 - gt14, dim=-1).mean(-1) * 1000)[vm].cpu())
+                    R[cname][f'{key}_pa'].append(pa_errors(p14[vm], gt14[vm]).cpu())
+                    ej = torch.norm(p17 - gt17, dim=-1) * 1000 * vm[:, None]
+                    R[cname][f'{key}_err_sot'].append((ej * (jm == 0)).sum().cpu()[None])
+                    R[cname][f'{key}_err_thay'].append((ej * (jm > 0)).sum().cpu()[None])
+                R[cname]['n_sot'].append(((jm == 0) & vm[:, None]).sum().cpu()[None])
+                R[cname]['n_thay'].append(((jm > 0) & vm[:, None]).sum().cpu()[None])
+    finally:
+        IMG.update({'mode': None, 'perm': None, 'ca_off': set()})
+        del sm.encode_image
+        del sm.head.forward
+        for blk in sm.fusion_blocks:
+            del blk.forward
+            del blk.joint_from_img.forward
+    res = {}
+    for c in conds:
+        d = {k: torch.cat(v) for k, v in R[c].items()}
+        o = {k: float(d[k].mean()) for k in ('mesh_mpjpe', 'mesh_pa', 'ctx_mpjpe', 'ctx_pa')}
+        for key in ('mesh', 'ctx'):
+            o[f'{key}_sot'] = float(d[f'{key}_err_sot'].sum() / d['n_sot'].sum().clamp_min(1))
+            o[f'{key}_thay'] = float(d[f'{key}_err_thay'].sum() / d['n_thay'].sum().clamp_min(1))
+        o['ti_le_sot'] = float(d['n_sot'].sum() / (d['n_sot'].sum() + d['n_thay'].sum()))
+        res[c] = o
+    return res, int(sum(len(v) for v in R['base']['mesh_mpjpe']))
+
+
+def report_knockout(name, res, n, title='KNOCK-OUT HyperGCN'):
     b = res['base']
-    log(f'=== D. KNOCK-OUT HyperGCN: {name} ({n} mau; 14 khop MPJPE / PA; sot / thay = MPJPE17 theo mask detector, '
+    log(f'=== D. {title}: {name} ({n} mau; 14 khop MPJPE / PA; sot / thay = MPJPE17 theo mask detector, '
         f'ti le sot {b["ti_le_sot"] * 100:.1f}%) ===')
     log(f'{"dieu kien":14s} | {"mesh MPJPE":>10s} {"PA":>7s} | {"ctx MPJPE":>10s} {"PA":>7s} | '
         f'{"mesh sot":>8s} {"thay":>7s} | {"ctx sot":>8s} {"thay":>7s}')
@@ -563,6 +711,10 @@ def main():
             f.write('\n'.join(LOG))
     all_stats = {}
     for name in [s.strip() for s in args.sets.split(',') if s.strip()]:
+        if args.img_ko:                                                             # [§112]
+            ik, n_ik = run_img_ko(name, model, dev)
+            report_knockout(name, ik, n_ik, title='D2 ANH CO ICH KHONG (tron anh / tat cross-attn)')
+            all_stats.setdefault(name, {})['img_ko'] = ik
         if args.knockout:
             ko, n_ko = run_knockout(name, model, dev)
             report_knockout(name, ko, n_ko)
@@ -580,6 +732,11 @@ def main():
         attn_figure(name, A, rng.choice(len(e), n, replace=False), 'ngau nhien', os.path.join(args.out_dir, f'{name}_attn_random.jpg'))
         attn_figure(name, A, np.argsort(e)[:n], 'ctx dung nhieu nhat', os.path.join(args.out_dir, f'{name}_attn_best.jpg'))
         attn_figure(name, A, np.argsort(-e)[:n], 'ctx sai nhieu nhat', os.path.join(args.out_dir, f'{name}_attn_worst.jpg'))
+    if args.img_ko:                                                                 # [§112] tap TRAIN
+        for name in [s.strip() for s in args.train_sets.split(',') if s.strip()]:
+            ik, n_ik = run_img_ko(name, model, dev, train=True)
+            report_knockout(f'TRAIN {name}', ik, n_ik, title='D2 ANH CO ICH KHONG (tron anh / tat cross-attn)')
+            all_stats.setdefault(f'TRAIN {name}', {})['img_ko'] = ik
     if args.knockout:
         for name in [s.strip() for s in args.train_sets.split(',') if s.strip()]:
             ko, n_ko = run_knockout(name, model, dev, train=True)                 # [§102c]
