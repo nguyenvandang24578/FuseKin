@@ -146,6 +146,12 @@ def combine():
         za = np.load(os.path.join(args.out, f'{name}_A.npz'))
         zb = np.load(os.path.join(args.out, f'{name}_B.npz'))
         assert np.array_equal(za['idx'], zb['idx']), f'{name}: A va B khac mau (doi --max_samples / --seed?)'
+        # A va B co the chay o 2 server khac nhau -> kiem tra du lieu trung (GT 3D, loi 2D OpenPose, mask detector)
+        dg = float(np.abs(za['gt'] - zb['gt']).max()) * 1000
+        de = float(np.abs(za['e2d'] - zb['e2d']).max())
+        dm = float(np.abs(za['jm'] - zb['jm']).max())
+        print(f'  [{name}] lech du lieu A vs B: GT 3D max {dg:.3f} mm | loi 2D max {de:.3f} px | mask max {dm:.0f}')
+        assert dg < 1.0 and de < 0.5 and dm == 0, f'{name}: du lieu 2 server KHAC nhau -> ket qua khong so duoc'
         gt, e2d_all, jm_all = za['gt'], za['e2d'], za['jm']
         pa_, pb_ = za['pred'], zb['pred']
         ea, eb = np.linalg.norm(pa_ - gt, axis=-1) * 1000, np.linalg.norm(pb_ - gt, axis=-1) * 1000

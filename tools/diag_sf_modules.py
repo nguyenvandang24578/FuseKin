@@ -56,6 +56,9 @@ Ket qua: <out_dir>/static.txt, report.txt, stats.json, <set>_attn_{random,best,w
      Muc tran biet dau: lap dau dz tung xuong theo GT (giu dx, dy, |dz|, dung lai theo cay xuong) cho lift va ctx ->
      MPJPE / PA 14 khop. Dung voi --sets va --train_sets.
      (§119c) --sign_bins: them bang theo khoang |dz GT| (chung, cang tay, dui) + muc tran khi CHI sua xuong |dz| > moc.
+     (§120) --sign_hyp: voi xuong lifter sai dau, trong K gia thuyet cua ImgLifter co gia thuyet nao DUNG dau khong;
+     do bat dong dau giua gia thuyet co bao duoc xuong sai khong (AUC); tran "chon dung gia thuyet tung xuong" = chi sua
+     dau o xuong co >= 1 gia thuyet dung dau. --sign_hyp_K > 0 doi imglift_K luc test (DOI CA dau ra mo hinh vi lift = TB).
      Neu mesh xuong gan ctx -> nut that la buoc khung xuong -> mesh.
 """
 import os, sys
@@ -91,6 +94,8 @@ parser.add_argument('--flip_rot', type=float, default=0.0, help='(§118) xoay qu
 parser.add_argument('--sign_test', action='store_true', help='(§119) D6: ti le sai dau do sau tung xuong + muc tran biet dau')
 parser.add_argument('--sign_min_dz', type=float, default=0.03, help='(§119) chi tinh xuong co |dz GT| > nguong (m)')
 parser.add_argument('--sign_bins', type=str, default='0.03,0.08,0.15', help='(§119c) moc khoang |dz GT| (m)')
+parser.add_argument('--sign_hyp', action='store_true', help='(§120) D6 them: gia thuyet ImgLifter co dung dau khong')
+parser.add_argument('--sign_hyp_K', type=int, default=0, help='(§120) >0: doi MODEL.imglift_K luc test')
 args = parser.parse_args()
 os.environ['CUDA_VISIBLE_DEVICES'] = args.gpu
 
@@ -905,13 +910,16 @@ SIGN_GROUPS = (('hong', (1, 4)), ('dui', (2, 5)), ('cang chan', (3, 6)), ('than-
                ('vai', (11, 14)), ('canh tay', (12, 15)), ('cang tay', (13, 16)))
 
 
-def sign_fix(src, gt, thr):
-    """Lap dau dz tung xuong cua src theo GT (giu dx, dy, |dz|), dung lai theo cay xuong. (B, 17, 3) goc Pelvis."""
+def sign_fix(src, gt, thr, allow=None):
+    """Lap dau dz tung xuong cua src theo GT (giu dx, dy, |dz|), dung lai theo cay xuong. (B, 17, 3) goc Pelvis.
+    allow (B, 16) bool | None: chi duoc lat o xuong allow = True (§120)."""
     out = torch.zeros_like(src)
     for c, p in zip(SIGN_C, SIGN_P):
         d = src[:, c] - src[:, p]
         dg = gt[:, c, 2] - gt[:, p, 2]
         flip = (torch.sign(d[:, 2]) != torch.sign(dg)) & (dg.abs() > thr)
+        if allow is not None:
+            flip = flip & allow[:, c - 1]
         dz = torch.where(flip, -d[:, 2], d[:, 2])
         out[:, c] = out[:, p] + torch.stack([d[:, 0], d[:, 1], dz], dim=-1)
     return out
@@ -943,6 +951,18 @@ def run_sign(name, model, dev, train=False):
     thr = float(args.sign_min_dz)
     bins = sorted(float(x) for x in args.sign_bins.split(',') if x.strip())            # [§119c]
     A = defaultdict(list)
+    CAP = {}
+    K_old = cfg.MODEL.get('imglift_K', None)
+    if args.sign_hyp:                                                         # [§120] bat gia thuyet cua lifter
+        if args.sign_hyp_K > 0:
+            cfg.MODEL.imglift_K = int(args.sign_hyp_K)
+        lift_cls = type(model).lift
+
+        def lift_cap(*a, **k):
+            r = lift_cls(model, *a, **k)
+            CAP['hyp'] = r[1].detach()
+            return r
+        model.lift = lift_cap
     for inputs, targets, meta in loader:
         img = inputs['img'].to(dev).float()
         B = img.shape[0]
@@ -963,6 +983,19 @@ def run_sign(name, model, dev, train=False):
                 'mesh': rr(torch.einsum('jk,bkc->bjc', reg, out['smpl_mesh_cam'].float()))}
         A['dzg'].append((gt17[:, ci, 2] - gt17[:, pi, 2])[vm].cpu())
         A['vis'].append((jm[:, ci] > 0)[vm].cpu())
+        allow = None
+        if args.sign_hyp:                                                     # [§120]
+            H = CAP['hyp'].float()
+            H = H - H[:, :, root:root + 1]                                    # (B, K, 17, 3)
+            sgt = torch.sign(gt17[:, ci, 2] - gt17[:, pi, 2])                 # (B, 16)
+            sh = torch.sign(H[:, :, ci, 2] - H[:, :, pi, 2])                  # (B, K, 16)
+            sl = torch.sign(srcs['lift'][:, ci, 2] - srcs['lift'][:, pi, 2])
+            ok = (sh == sgt[:, None]).sum(1)                                  # so gia thuyet dung dau
+            dis = (sh != sl[:, None]).sum(1)                                  # so gia thuyet khac dau lift
+            allow = ok > 0
+            A['h_ok'].append(ok[vm].cpu())
+            A['h_dis'].append(dis[vm].cpu())
+            CAP['K'] = int(H.shape[1])
         gt14 = gt17[vm][:, ev]
         for k, s17 in srcs.items():
             A[f'dz_{k}'].append((s17[:, ci, 2] - s17[:, pi, 2])[vm].cpu())
@@ -970,10 +1003,16 @@ def run_sign(name, model, dev, train=False):
                 continue
             fixes = [('', s17), ('_fix', sign_fix(s17, gt17, thr))]
             fixes += [(f'_fix{int(round(t * 100))}', sign_fix(s17, gt17, t)) for t in bins[1:]]   # [§119c]
+            if allow is not None:                                             # [§120] chi sua noi co gia thuyet dung
+                fixes.append(('_fixhyp', sign_fix(s17, gt17, thr, allow)))
             for tag, q in fixes:
                 q14 = q[vm][:, ev]
                 A[f'e_{k}{tag}'].append((torch.norm(q14 - gt14, dim=-1).mean(-1) * 1000).cpu())
                 A[f'p_{k}{tag}'].append(pa_errors(q14, gt14).float().cpu())
+    if args.sign_hyp:                                                         # [§120] tra lai nhu cu
+        del model.lift
+        if K_old is not None:
+            cfg.MODEL.imglift_K = K_old
     d = {k: torch.cat(v) for k, v in A.items()}
     valid = d['dzg'].abs() > thr
     sg = torch.sign(d['dzg'])
@@ -1017,6 +1056,44 @@ def run_sign(name, model, dev, train=False):
         for lo, hi in zip(edges[:-1], edges[1:]):
             lab = f'{gname} {lo * 100:.0f}-{hi * 100:.0f}cm' if hi < float('inf') else f'{gname} >{lo * 100:.0f}cm'
             res['bins'][lab] = stat(gsel & (adz >= lo) & (adz < hi))
+    if args.sign_hyp and 'h_ok' in d:                                         # [§120]
+        K = CAP.get('K', 1)
+        ok, dis = d['h_ok'], d['h_dis']
+
+        def auc(cnt, lab):
+            """AUC cua diem roi rac (so gia thuyet bat dong 0..K) du doan lab, tinh ca hoa."""
+            n1, n0 = int(lab.sum()), int((~lab).sum())
+            if n1 == 0 or n0 == 0:
+                return float('nan')
+            c1 = torch.bincount(cnt[lab].long(), minlength=K + 1).double()
+            c0 = torch.bincount(cnt[~lab].long(), minlength=K + 1).double()
+            below0 = torch.cumsum(c0, 0) - c0
+            return float(((c1 * (below0 + 0.5 * c0)).sum()) / (n1 * n0))
+
+        def hstat(sel):
+            v = valid & sel
+            lw = wrong['lift'] & sel
+            lr = (~wrong['lift']) & v
+            nw = max(int(lw.sum()), 1)
+            nr = max(int(lr.sum()), 1)
+            return {'n_sai': int(lw.sum()),
+                    'co_dung': float((ok[lw] > 0).sum()) / nw * 100,
+                    'da_so': float((ok[lw] * 2 > K).sum()) / nw * 100,
+                    'tb_dung': float(ok[lw].float().mean()) / K * 100 if lw.any() else float('nan'),
+                    'dung_co_sai': float((ok[lr] < K).sum()) / nr * 100,
+                    'dis_sai': float(dis[lw].float().mean()) / K * 100 if lw.any() else float('nan'),
+                    'dis_dung': float(dis[lr].float().mean()) / K * 100 if lr.any() else float('nan'),
+                    'auc': auc(dis[v], wrong['lift'][v])}
+        res['hyp'] = {'K': K}
+        res['hyp']['TAT CA'] = hstat(torch.ones_like(valid))
+        for g in ('cang tay', 'dui'):
+            sel = torch.zeros_like(valid)
+            for j in dict(SIGN_GROUPS)[g]:
+                sel[:, col[j]] = True
+            res['hyp'][g] = hstat(sel)
+        for lo, hi in zip(edges[:-1], edges[1:]):
+            lab = f'chung {lo * 100:.0f}-{hi * 100:.0f}cm' if hi < float('inf') else f'chung >{lo * 100:.0f}cm'
+            res['hyp'][lab] = hstat((adz >= lo) & (adz < hi))
     return res
 
 
@@ -1043,6 +1120,23 @@ def report_sign(name, res):
             for key in sorted((x for x in t if x.startswith(k + '_fix') and x != k + '_fix'), key=lambda x: int(x[len(k) + 4:])):
                 parts.append(f'chi > {key[len(k) + 4:]}cm {t[key][0]:.2f} / {t[key][1]:.2f}')
             log(f'Tran {k} (goc {t[k][0]:.2f} / {t[k][1]:.2f}): ' + ' | '.join(parts))
+    if res.get('hyp'):                                                        # [§120]
+        h = res['hyp']
+        log(f'-- gia thuyet ImgLifter (K = {h["K"]}) --')
+        log(f'{"nhom":16s} | {"lift sai":>8s} | {">=1 GT dung":>11s} {"da so dung":>10s} {"TB % dung":>9s} | '
+            f'{"lift dung ma co GT sai":>22s} | {"bat dong: sai":>13s} {"dung":>6s} {"AUC":>6s}')
+        for g, o in h.items():
+            if g == 'K':
+                continue
+            log(f'{g:16s} | {o["n_sai"]:8d} | {o["co_dung"]:10.1f}% {o["da_so"]:9.1f}% {o["tb_dung"]:8.1f}% | '
+                f'{o["dung_co_sai"]:21.1f}% | {o["dis_sai"]:12.1f}% {o["dis_dung"]:5.1f}% {o["auc"]:6.3f}')
+        log('(GT = gia thuyet; ">=1 GT dung" = trong cac xuong lifter SAI dau, % co it nhat 1 gia thuyet dung dau; '
+            'bat dong = % gia thuyet khac dau voi lift; AUC = bat dong du doan lift sai dau)')
+        for k in ('lift', 'ctx'):
+            if k + '_fixhyp' in t:
+                log(f'Tran "chon dung gia thuyet tung xuong" {k}: {t[k][0]:.2f} / {t[k][1]:.2f} -> '
+                    f'{t[k + "_fixhyp"][0]:.2f} / {t[k + "_fixhyp"][1]:.2f} (so voi biet dau hoan toan '
+                    f'{t[k + "_fix"][0]:.2f} / {t[k + "_fix"][1]:.2f})')
     log()
 
 
