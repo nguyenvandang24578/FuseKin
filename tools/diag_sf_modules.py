@@ -50,6 +50,11 @@ Ket qua: <out_dir>/static.txt, report.txt, stats.json, <set>_attn_{random,best,w
      Bang rieng: loi lifter (dau vao) / ctx tren khop BI LAT va khop khong lat; % phuc hoi = phan loi lat bi xoa.
      Doc: flip_ca_off_all van phuc hoi gan bang flip -> Student sua lat KHONG can anh (nhieu khong ep doc anh);
      mat phuc hoi -> Student co dung anh. Dung voi --sets va --train_sets (vd Human36M).
+  D6. (2026-12-17, §119, --sign_test) DAU DO SAU tung xuong (truoc / sau so voi khop cha, theo truc z camera) cua
+     lifter / ctx / mesh so voi GT, chi tinh xuong co |dz GT| > --sign_min_dz (m). Bao: % sai dau theo nhom xuong va theo
+     khop con detector thay / sot; ctx (mesh) SUA bao nhieu % xuong lifter sai dau, PHA bao nhieu % xuong lifter dung dau.
+     Muc tran biet dau: lap dau dz tung xuong theo GT (giu dx, dy, |dz|, dung lai theo cay xuong) cho lift va ctx ->
+     MPJPE / PA 14 khop. Dung voi --sets va --train_sets.
      Neu mesh xuong gan ctx -> nut that la buoc khung xuong -> mesh.
 """
 import os, sys
@@ -82,6 +87,8 @@ parser.add_argument('--fit_steps', type=int, default=100)
 parser.add_argument('--flip_test', action='store_true', help='(§118) D5: lat do sau pose lifter luc test, co / khong anh')
 parser.add_argument('--flip_bone_p', type=float, default=0.25, help='(§118) xac suat lat moi xuong (nhu sf_lift_noise_bone_p)')
 parser.add_argument('--flip_rot', type=float, default=0.0, help='(§118) xoay quanh truc doc +- do (0 = chi lat)')
+parser.add_argument('--sign_test', action='store_true', help='(§119) D6: ti le sai dau do sau tung xuong + muc tran biet dau')
+parser.add_argument('--sign_min_dz', type=float, default=0.03, help='(§119) chi tinh xuong co |dz GT| > nguong (m)')
 args = parser.parse_args()
 os.environ['CUDA_VISIBLE_DEVICES'] = args.gpu
 
@@ -887,6 +894,128 @@ def run_fit_ctx(name, model, dev):
     return res, int(sum(len(v) for v in R['base']['mesh_mpjpe']))
 
 
+# ---------------------------------------------------------------------------------------------------------
+# D6. (§119) Dau do sau tung xuong: lifter / ctx / mesh so voi GT + muc tran biet dau
+# ---------------------------------------------------------------------------------------------------------
+SIGN_C = list(range(1, 17))                                                   # khop con
+SIGN_P = [0, 1, 2, 0, 4, 5, 0, 7, 8, 9, 8, 11, 12, 8, 14, 15]                 # khop cha (cha luon < con)
+SIGN_GROUPS = (('hong', (1, 4)), ('dui', (2, 5)), ('cang chan', (3, 6)), ('than-dau', (7, 8, 9, 10)),
+               ('vai', (11, 14)), ('canh tay', (12, 15)), ('cang tay', (13, 16)))
+
+
+def sign_fix(src, gt, thr):
+    """Lap dau dz tung xuong cua src theo GT (giu dx, dy, |dz|), dung lai theo cay xuong. (B, 17, 3) goc Pelvis."""
+    out = torch.zeros_like(src)
+    for c, p in zip(SIGN_C, SIGN_P):
+        d = src[:, c] - src[:, p]
+        dg = gt[:, c, 2] - gt[:, p, 2]
+        flip = (torch.sign(d[:, 2]) != torch.sign(dg)) & (dg.abs() > thr)
+        dz = torch.where(flip, -d[:, 2], d[:, 2])
+        out[:, c] = out[:, p] + torch.stack([d[:, 0], d[:, 1], dz], dim=-1)
+    return out
+
+
+@torch.no_grad()
+def run_sign(name, model, dev, train=False):
+    import random
+    from utils.img_lifter_tools import pa_errors
+    if train:
+        from utils.jotr_dataset import get_train_dataset
+        np.random.seed(args.seed)
+        random.seed(args.seed)
+        torch.manual_seed(args.seed)
+        ds = get_train_dataset(name, None)
+    else:
+        cfg.DATASET.pw3d_ocpc_test_only = (args.ocpc_mode == 'test') and name in ('3dpw-oc', '3dpw-pc')
+        ds = get_test_dataset(name, None)
+    reg = torch.as_tensor(ds.h36m_joint_regressor, dtype=torch.float32, device=dev)
+    root = int(getattr(ds, 'h36m_root_joint_idx', 0))
+    ev = torch.as_tensor(getattr(ds, 'h36m_eval_joint', (1, 2, 3, 4, 5, 6, 8, 10, 11, 12, 13, 14, 15, 16)), device=dev)
+    idx = np.arange(len(ds))
+    if args.max_samples and args.max_samples < len(ds):
+        idx = np.sort(np.random.RandomState(args.seed).choice(len(ds), args.max_samples, replace=False))
+    loader = DataLoader(Subset(ds, idx.tolist()), batch_size=args.batch_size, shuffle=False,
+                        num_workers=cfg.DATASET.workers, worker_init_fn=lambda w: np.random.seed(args.seed + w))
+    ci = torch.tensor(SIGN_C, device=dev)
+    pi = torch.tensor(SIGN_P, device=dev)
+    thr = float(args.sign_min_dz)
+    A = defaultdict(list)
+    for inputs, targets, meta in loader:
+        img = inputs['img'].to(dev).float()
+        B = img.shape[0]
+        jm = inputs['joints_mask'].to(dev).float().reshape(B, 17)
+        vm = (meta['is_valid_fit'].to(dev).float().reshape(B) > 0.5) if (train and 'is_valid_fit' in meta) \
+            else torch.ones(B, dtype=torch.bool, device=dev)
+        if not bool(vm.any()):
+            continue
+        torch.manual_seed(args.seed)
+        out = model(img, inputs['joints'].to(dev).float(), is_train=False, joints_mask=jm,
+                    cam_bbox=inputs['cam_bbox'].to(dev).float())
+
+        def rr(x):
+            x = x.float()
+            return x - x[:, root:root + 1]
+        gt17 = rr(torch.einsum('jk,bkc->bjc', reg, targets['smpl_mesh_cam'].to(dev).float()))
+        srcs = {'lift': rr(out['lifted_joints_3d']), 'ctx': rr(out['ctx_3d']),
+                'mesh': rr(torch.einsum('jk,bkc->bjc', reg, out['smpl_mesh_cam'].float()))}
+        A['dzg'].append((gt17[:, ci, 2] - gt17[:, pi, 2])[vm].cpu())
+        A['vis'].append((jm[:, ci] > 0)[vm].cpu())
+        gt14 = gt17[vm][:, ev]
+        for k, s17 in srcs.items():
+            A[f'dz_{k}'].append((s17[:, ci, 2] - s17[:, pi, 2])[vm].cpu())
+            if k == 'mesh':
+                continue
+            for tag, q in (('', s17), ('_fix', sign_fix(s17, gt17, thr))):
+                q14 = q[vm][:, ev]
+                A[f'e_{k}{tag}'].append((torch.norm(q14 - gt14, dim=-1).mean(-1) * 1000).cpu())
+                A[f'p_{k}{tag}'].append(pa_errors(q14, gt14).float().cpu())
+    d = {k: torch.cat(v) for k, v in A.items()}
+    valid = d['dzg'].abs() > thr
+    sg = torch.sign(d['dzg'])
+    wrong = {k: (torch.sign(d[f'dz_{k}']) != sg) & valid for k in ('lift', 'ctx', 'mesh')}
+    res = {'n_mau': int(d['dzg'].shape[0]), 'nhom': {}, 'tran': {}}
+
+    def stat(sel):
+        v = valid & sel
+        n = int(v.sum())
+        o = {'n': n}
+        for k in ('lift', 'ctx', 'mesh'):
+            o[f'sai_{k}'] = float((wrong[k] & sel).sum()) / max(n, 1) * 100
+        lw = wrong['lift'] & sel
+        lr = (~wrong['lift']) & v
+        for k in ('ctx', 'mesh'):
+            o[f'sua_{k}'] = float((lw & ~wrong[k]).sum()) / max(int(lw.sum()), 1) * 100
+            o[f'pha_{k}'] = float((lr & wrong[k]).sum()) / max(int(lr.sum()), 1) * 100
+        return o
+    col = {c: i for i, c in enumerate(SIGN_C)}
+    for gname, js in SIGN_GROUPS:
+        sel = torch.zeros_like(valid)
+        for j in js:
+            sel[:, col[j]] = True
+        res['nhom'][gname] = stat(sel)
+    res['nhom']['TAT CA'] = stat(torch.ones_like(valid))
+    res['nhom']['khop con THAY'] = stat(d['vis'])
+    res['nhom']['khop con SOT'] = stat(~d['vis'])
+    for k in ('lift', 'ctx'):
+        for tag in ('', '_fix'):
+            res['tran'][f'{k}{tag}'] = [float(d[f'e_{k}{tag}'].mean()), float(d[f'p_{k}{tag}'].mean())]
+    return res
+
+
+def report_sign(name, res):
+    log(f'=== D6. DAU DO SAU TUNG XUONG: {name} ({res["n_mau"]} mau; chi xuong |dz GT| > {args.sign_min_dz * 100:.0f} cm) ===')
+    log(f'{"nhom":14s} | {"n xuong":>7s} | {"sai dau %: lift":>15s} {"ctx":>6s} {"mesh":>6s} | '
+        f'{"ctx sua":>7s} {"pha":>5s} | {"mesh sua":>8s} {"pha":>5s}')
+    for g, o in res['nhom'].items():
+        log(f'{g:14s} | {o["n"]:7d} | {o["sai_lift"]:15.1f} {o["sai_ctx"]:6.1f} {o["sai_mesh"]:6.1f} | '
+            f'{o["sua_ctx"]:7.1f} {o["pha_ctx"]:5.1f} | {o["sua_mesh"]:8.1f} {o["pha_mesh"]:5.1f}')
+    log('(sua = % xuong lifter SAI dau ma ctx / mesh dung dau; pha = % xuong lifter DUNG dau ma ctx / mesh sai dau)')
+    t = res['tran']
+    log(f'Muc tran biet dau (14 khop MPJPE / PA): lift {t["lift"][0]:.2f} / {t["lift"][1]:.2f} -> {t["lift_fix"][0]:.2f} / '
+        f'{t["lift_fix"][1]:.2f} | ctx {t["ctx"][0]:.2f} / {t["ctx"][1]:.2f} -> {t["ctx_fix"][0]:.2f} / {t["ctx_fix"][1]:.2f}')
+    log()
+
+
 def report_knockout(name, res, n, title='KNOCK-OUT HyperGCN',
                     legend='(dong base = gia tri tuyet doi; cac dong khac = chenh lech so voi base, + la XAU hon khi tat)'):
     b = res['base']
@@ -927,6 +1056,10 @@ def main():
             report_knockout(name, fc, n_fc, title=f'D4 MESH BAM CTX ({args.fit_steps} buoc toi uu luc test)',
                             legend='(base = tuyet doi; dong khac = chenh lech so base, - la TOT hon; cot ctx khong doi)')
             all_stats.setdefault(name, {})['fit_ctx'] = fc
+        if args.sign_test:                                                          # [§119]
+            sg = run_sign(name, model, dev)
+            report_sign(name, sg)
+            all_stats.setdefault(name, {})['sign_test'] = sg
         if args.flip_test:                                                          # [§118]
             fl, n_fl = run_img_ko(name, model, dev, flip=True)
             report_knockout(name, fl, n_fl, title='D5 LAT DO SAU (co / khong anh)')
@@ -957,6 +1090,11 @@ def main():
         attn_figure(name, A, rng.choice(len(e), n, replace=False), 'ngau nhien', os.path.join(args.out_dir, f'{name}_attn_random.jpg'))
         attn_figure(name, A, np.argsort(e)[:n], 'ctx dung nhieu nhat', os.path.join(args.out_dir, f'{name}_attn_best.jpg'))
         attn_figure(name, A, np.argsort(-e)[:n], 'ctx sai nhieu nhat', os.path.join(args.out_dir, f'{name}_attn_worst.jpg'))
+    if args.sign_test:                                                              # [§119] tap TRAIN
+        for name in [s.strip() for s in args.train_sets.split(',') if s.strip()]:
+            sg = run_sign(name, model, dev, train=True)
+            report_sign(f'TRAIN {name}', sg)
+            all_stats.setdefault(f'TRAIN {name}', {})['sign_test'] = sg
     if args.flip_test:                                                              # [§118] tap TRAIN
         for name in [s.strip() for s in args.train_sets.split(',') if s.strip()]:
             fl, n_fl = run_img_ko(name, model, dev, train=True, flip=True)
