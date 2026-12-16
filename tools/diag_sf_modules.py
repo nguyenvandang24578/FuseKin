@@ -43,6 +43,13 @@ Ket qua: <out_dir>/static.txt, report.txt, stats.json, <set>_attn_{random,best,w
      --fit_steps buoc (Adam) de 17 khop H36M hoi quy tu mesh khop ctx_3d (detach, goc tai Pelvis), beta GIU NGUYEN.
        base | fit0 (giai ma lai 0 buoc, kiem tra khop base) | fit_aa (toi uu tu do axis-angle 22 khop) |
        fit_aa_reg (+ phat lech khoi pose ban dau) | fit_vposer (toi uu z VPoser + root -> pose hop ly).
+  D5. (2026-12-17, §118, --flip_test) Student sua loi LAT DO SAU bang ANH hay bang hieu biet dang nguoi: luc test them
+     nhieu lat do sau (_lift_depth_noise cua §100, moi mau, xac suat lat moi xuong --flip_bone_p, xoay --flip_rot) vao
+     pose lifter (monkeypatch model.lift, KHONG sua model), cung nhieu cho moi dieu kien (seed):
+       flip | flip_ca_off_all (bo cross-attn doc anh) | flip_img_shuffle_all (anh cua mau khac) | base | ca_off_all.
+     Bang rieng: loi lifter (dau vao) / ctx tren khop BI LAT va khop khong lat; % phuc hoi = phan loi lat bi xoa.
+     Doc: flip_ca_off_all van phuc hoi gan bang flip -> Student sua lat KHONG can anh (nhieu khong ep doc anh);
+     mat phuc hoi -> Student co dung anh. Dung voi --sets va --train_sets (vd Human36M).
      Neu mesh xuong gan ctx -> nut that la buoc khung xuong -> mesh.
 """
 import os, sys
@@ -72,6 +79,9 @@ parser.add_argument('--img_ko', action='store_true', help='(§112) D2: tron anh 
 parser.add_argument('--gd1_ko', action='store_true', help='(§115) D3: bo phan sua j3d cua GD1 luc test')
 parser.add_argument('--fit_ctx', action='store_true', help='(§116) D4: toi uu SMPL luc test cho khop mesh bam ctx')
 parser.add_argument('--fit_steps', type=int, default=100)
+parser.add_argument('--flip_test', action='store_true', help='(§118) D5: lat do sau pose lifter luc test, co / khong anh')
+parser.add_argument('--flip_bone_p', type=float, default=0.25, help='(§118) xac suat lat moi xuong (nhu sf_lift_noise_bone_p)')
+parser.add_argument('--flip_rot', type=float, default=0.0, help='(§118) xoay quanh truc doc +- do (0 = chi lat)')
 args = parser.parse_args()
 os.environ['CUDA_VISIBLE_DEVICES'] = args.gpu
 
@@ -550,7 +560,7 @@ def run_knockout(name, model, dev, train=False):
 # ---------------------------------------------------------------------------------------------------------
 # D2. (§112) Anh co ich khong: tron anh / tat cross-attn luc test
 # ---------------------------------------------------------------------------------------------------------
-IMG = {'mode': None, 'perm': None, 'ca_off': set(), 'gd1': None}
+IMG = {'mode': None, 'perm': None, 'ca_off': set(), 'gd1': None, 'flip': False, 'fmask': None, 'lift_used': None}
 
 
 def dec_forward_ko(layer, tgt, qpos_sa, qpos_ca, mem, mpos, ca_mask=None):
@@ -584,7 +594,7 @@ IMG_CONDS = ('base', 'img_shuffle_all', 'img_shuffle_gd2', 'img_shuffle_head', '
 
 
 @torch.no_grad()
-def run_img_ko(name, model, dev, train=False, gd1=False):
+def run_img_ko(name, model, dev, train=False, gd1=False, flip=False):
     import types
     import random
     from utils.img_lifter_tools import pa_errors
@@ -597,6 +607,8 @@ def run_img_ko(name, model, dev, train=False, gd1=False):
         conds.remove('img_shuffle_head')
     if gd1:                                                                   # [§115] D3
         conds = ['base', 'gd1_delta0', 'gd1_j3d_lift']
+    if flip:                                                                  # [§118] D5: dieu kien lat chay TRUOC de co fmask
+        conds = ['flip', 'flip_ca_off_all', 'flip_img_shuffle_all', 'base', 'ca_off_all']
     if train:
         from utils.jotr_dataset import get_train_dataset
         np.random.seed(args.seed)
@@ -645,6 +657,21 @@ def run_img_ko(name, model, dev, train=False, gd1=False):
         lf = (aux['lift_used'].float() * aux['keep3d'].float()).to(j3d_init.dtype)
         return lf - lf[:, 0:1], joint_tok, aux
     hk_swap = sm.stage1.register_forward_hook(_swap_j3d)
+    if flip:                                                                  # [§118] them nhieu lat do sau vao pose lifter
+        from models.fusekin_v11 import _lift_depth_noise
+        lift_cls = type(model).lift
+
+        def lift_flip(*a, **k):
+            pose, hyp, xy, lb = lift_cls(model, *a, **k)
+            if IMG['flip']:
+                PP = torch.cat([pose[:, None], hyp], dim=1)
+                PN = _lift_depth_noise(PP, torch.ones(pose.shape[0], device=pose.device), 1.0,
+                                       args.flip_bone_p, args.flip_rot)
+                IMG['fmask'] = (PN[:, 0] - PP[:, 0]).abs().sum(-1) > 1e-6        # (B, 17) khop bi doi
+                pose, hyp = PN[:, 0], PN[:, 1:]
+            IMG['lift_used'] = pose.detach()
+            return pose, hyp, xy, lb
+        model.lift = lift_flip
     for i, blk in enumerate(sm.fusion_blocks):
         blk.forward = types.MethodType(fusion_forward_img, blk)
         blk.joint_from_img._li = i
@@ -664,11 +691,14 @@ def run_img_ko(name, model, dev, train=False, gd1=False):
             gt17 = torch.einsum('jk,bkc->bjc', reg, targets['smpl_mesh_cam'].to(dev).float())
             gt17 = gt17 - gt17[:, root:root + 1]
             gt14 = gt17[:, ev]
+            IMG['fmask'] = None
             for cname in conds:
-                IMG['mode'] = {'img_shuffle_all': 'all', 'img_shuffle_gd2': 'gd2', 'img_shuffle_head': 'head'}.get(cname)
-                IMG['gd1'] = {'gd1_delta0': 'delta0', 'gd1_j3d_lift': 'j3d_lift'}.get(cname)
-                IMG['ca_off'] = set(range(L)) if cname == 'ca_off_all' else (
-                    {int(cname[-1])} if cname.startswith('ca_off_L') else set())
+                IMG['flip'] = cname.startswith('flip')                         # [§118]
+                c2 = cname[5:] if cname.startswith('flip_') else ('base' if cname == 'flip' else cname)
+                IMG['mode'] = {'img_shuffle_all': 'all', 'img_shuffle_gd2': 'gd2', 'img_shuffle_head': 'head'}.get(c2)
+                IMG['gd1'] = {'gd1_delta0': 'delta0', 'gd1_j3d_lift': 'j3d_lift'}.get(c2)
+                IMG['ca_off'] = set(range(L)) if c2 == 'ca_off_all' else (
+                    {int(c2[-1])} if c2.startswith('ca_off_L') else set())
                 torch.manual_seed(args.seed)
                 out = model(img, inputs['joints'].to(dev).float(), is_train=False, joints_mask=jm,
                             cam_bbox=inputs['cam_bbox'].to(dev).float())
@@ -683,8 +713,25 @@ def run_img_ko(name, model, dev, train=False, gd1=False):
                     R[cname][f'{key}_err_thay'].append((ej * (jm > 0)).sum().cpu()[None])
                 R[cname]['n_sot'].append(((jm == 0) & vm[:, None]).sum().cpu()[None])
                 R[cname]['n_thay'].append(((jm > 0) & vm[:, None]).sum().cpu()[None])
+                if flip and IMG['fmask'] is not None:                         # [§118] loi tren khop bi lat / khong lat
+                    lat = IMG['fmask'] & vm[:, None]
+                    kl = (~IMG['fmask']) & vm[:, None]
+                    kl[:, root] = False
+                    c17 = out['ctx_3d'].float()
+                    c17 = c17 - c17[:, root:root + 1]
+                    l17 = IMG['lift_used'].float()
+                    l17 = l17 - l17[:, root:root + 1]
+                    ec = torch.norm(c17 - gt17, dim=-1) * 1000
+                    el = torch.norm(l17 - gt17, dim=-1) * 1000
+                    for nm, msk in (('lat', lat), ('klat', kl)):
+                        R[cname][f'ctx_{nm}'].append((ec * msk).sum().cpu()[None])
+                        R[cname][f'lift_{nm}'].append((el * msk).sum().cpu()[None])
+                        R[cname][f'n_{nm}'].append(msk.sum().cpu()[None])
     finally:
-        IMG.update({'mode': None, 'perm': None, 'ca_off': set(), 'gd1': None})
+        IMG.update({'mode': None, 'perm': None, 'ca_off': set(), 'gd1': None, 'flip': False, 'fmask': None,
+                    'lift_used': None})
+        if flip:
+            del model.lift
         hk_delta.remove()
         hk_swap.remove()
         del sm.encode_image
@@ -700,8 +747,33 @@ def run_img_ko(name, model, dev, train=False, gd1=False):
             o[f'{key}_sot'] = float(d[f'{key}_err_sot'].sum() / d['n_sot'].sum().clamp_min(1))
             o[f'{key}_thay'] = float(d[f'{key}_err_thay'].sum() / d['n_thay'].sum().clamp_min(1))
         o['ti_le_sot'] = float(d['n_sot'].sum() / (d['n_sot'].sum() + d['n_thay'].sum()))
+        if 'n_lat' in d:                                                      # [§118]
+            for nm in ('lat', 'klat'):
+                nn_ = d[f'n_{nm}'].sum().clamp_min(1)
+                o[f'ctx_{nm}'] = float(d[f'ctx_{nm}'].sum() / nn_)
+                o[f'lift_{nm}'] = float(d[f'lift_{nm}'].sum() / nn_)
+            o['n_lat'] = int(d['n_lat'].sum())
         res[c] = o
     return res, int(sum(len(v) for v in R['base']['mesh_mpjpe']))
+
+
+def report_flip(name, res, n):
+    """[§118] Bang loi tren khop bi lat do sau (MPJPE17, mm) va % phuc hoi."""
+    if 'ctx_lat' not in res.get('flip', {}):
+        return
+    clean = res['base']['ctx_lat']                                            # ctx khi KHONG lat, cung khop
+    log(f'=== D5. LAT DO SAU LUC TEST: {name} ({n} mau; {res["flip"]["n_lat"]} khop bi lat; '
+        f'bone_p {args.flip_bone_p}, xoay {args.flip_rot} do; MPJPE17 mm) ===')
+    log(f'{"dieu kien":22s} | {"lift lat":>9s} {"ctx lat":>8s} {"ctx klat":>9s} | {"phuc hoi":>8s}')
+    for c, o in res.items():
+        rec = ''
+        if c.startswith('flip'):
+            den = o['lift_lat'] - clean
+            rec = f'{(o["lift_lat"] - o["ctx_lat"]) / den * 100:7.1f}%' if abs(den) > 1e-6 else '    n/a'
+        log(f'{c:22s} | {o["lift_lat"]:9.2f} {o["ctx_lat"]:8.2f} {o["ctx_klat"]:9.2f} | {rec:>8s}')
+    log('(lat = khop thuoc nhanh bi lat; klat = khop con lai tru Pelvis; phuc hoi = (lift lat - ctx lat) / '
+        '(lift lat - ctx lat cua base) -> 100% = ctx ve bang luc khong lat)')
+    log()
 
 
 # ---------------------------------------------------------------------------------------------------------
@@ -855,6 +927,11 @@ def main():
             report_knockout(name, fc, n_fc, title=f'D4 MESH BAM CTX ({args.fit_steps} buoc toi uu luc test)',
                             legend='(base = tuyet doi; dong khac = chenh lech so base, - la TOT hon; cot ctx khong doi)')
             all_stats.setdefault(name, {})['fit_ctx'] = fc
+        if args.flip_test:                                                          # [§118]
+            fl, n_fl = run_img_ko(name, model, dev, flip=True)
+            report_knockout(name, fl, n_fl, title='D5 LAT DO SAU (co / khong anh)')
+            report_flip(name, fl, n_fl)
+            all_stats.setdefault(name, {})['flip_test'] = fl
         if args.gd1_ko:                                                             # [§115]
             g1, n_g1 = run_img_ko(name, model, dev, gd1=True)
             report_knockout(name, g1, n_g1, title='D3 PHAN SUA j3d CUA GD1')
@@ -880,6 +957,12 @@ def main():
         attn_figure(name, A, rng.choice(len(e), n, replace=False), 'ngau nhien', os.path.join(args.out_dir, f'{name}_attn_random.jpg'))
         attn_figure(name, A, np.argsort(e)[:n], 'ctx dung nhieu nhat', os.path.join(args.out_dir, f'{name}_attn_best.jpg'))
         attn_figure(name, A, np.argsort(-e)[:n], 'ctx sai nhieu nhat', os.path.join(args.out_dir, f'{name}_attn_worst.jpg'))
+    if args.flip_test:                                                              # [§118] tap TRAIN
+        for name in [s.strip() for s in args.train_sets.split(',') if s.strip()]:
+            fl, n_fl = run_img_ko(name, model, dev, train=True, flip=True)
+            report_knockout(f'TRAIN {name}', fl, n_fl, title='D5 LAT DO SAU (co / khong anh)')
+            report_flip(f'TRAIN {name}', fl, n_fl)
+            all_stats.setdefault(f'TRAIN {name}', {})['flip_test'] = fl
     if args.gd1_ko:                                                                 # [§115] tap TRAIN
         for name in [s.strip() for s in args.train_sets.split(',') if s.strip()]:
             g1, n_g1 = run_img_ko(name, model, dev, train=True, gd1=True)
