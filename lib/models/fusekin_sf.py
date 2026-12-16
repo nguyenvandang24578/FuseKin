@@ -11,6 +11,8 @@ lib/models/fusekin_sf.py -- FuseKin Skeleton-First (SF, 2026-12-06, nguoi dung d
                               (refine_history, giong §69b).
     GD 4  VPoser dong bang + SMPL.
   Dau ra dung dung cac key cua V11Head -> base.py / test dung lai nguyen ven.
+  [SF-lean §123, nhanh kinsign-rvq] bo GCN sua j3d GD1; HyperGCN chi L0 + L cuoi (bo cong g, nhanh part);
+  cross-attn doc 17 khop + 2 diem / xuong; cap nhat khung xuong theo xuong (lat dau dz mem + delta, BCE dau).
 """
 import math
 
@@ -176,7 +178,7 @@ class KinAttnGCN(nn.Module):
 # GD 1: Skeleton-First (khong dung anh)
 # ============================================================================================================
 class SkeletonFirst(nn.Module):
-    """Cham (r3D, r2D) tu tin hieu KHONG phai anh -> GCN cay xuong co cong r3D -> j3d_init -> token khop thuan xuong."""
+    """Cham (r3D, r2D) tu tin hieu KHONG phai anh -> j3d_init = lift (SF-lean: bo GCN) -> token khop thuan xuong."""
     _sample_keep3d = ReliabilityRouter._sample_keep3d       # cung co che drop3d (keep_s, v11_test_drop3d) voi v11
 
     def __init__(self, dim, drop3d_sample=0.2, drop3d_joint=0.1, rr_corrupt_prob=0.3, n_gcn=2, gcn_mode='plain'):
@@ -193,25 +195,9 @@ class SkeletonFirst(nn.Module):
             nn.Linear(15 + 16, dim // 2), nn.LayerNorm(dim // 2), nn.GELU(), nn.Linear(dim // 2, 2),
         )
 
-        # Buoc 3: GCN cay xuong (+ doi xung) co cong r3D
-        A = skeleton_adjacency()
-        self.register_buffer('adj', A, persistent=False)                              # (17, 17)
-        self.node_in = nn.Sequential(nn.Linear(7, dim), nn.LayerNorm(dim), nn.GELU(), nn.Linear(dim, dim))
-        self.gcn_jid = nn.Embedding(N_JOINT, dim)
-        self.miss3d_tok = nn.Parameter(torch.zeros(1, 1, dim))
-        if gcn_mode == 'kin_attn':
-            # (moi) attention co huong + quet goc -> ngon; khong tao gcn_* cu (tranh tham so thua)
-            self.kin_gcn = KinAttnGCN(dim)
-        else:
-            self.gcn_norm = nn.ModuleList([nn.LayerNorm(dim) for _ in range(int(n_gcn))])
-            self.gcn_msg = nn.ModuleList([nn.Linear(dim, dim) for _ in range(int(n_gcn))])
-            self.gcn_upd = nn.ModuleList([
-                nn.Sequential(nn.LayerNorm(2 * dim), nn.Linear(2 * dim, dim), nn.GELU(), nn.Linear(dim, dim))
-                for _ in range(int(n_gcn))
-            ])
-        self.delta_init = nn.Sequential(nn.LayerNorm(dim), nn.Linear(dim, dim // 2), nn.GELU(), nn.Linear(dim // 2, 3))
-        nn.init.normal_(self.delta_init[-1].weight, std=1e-3)                          # luc dau j3d_init ~ lift
-        nn.init.zeros_(self.delta_init[-1].bias)
+        # [SF-lean §123] BO GCN sua j3d cua GD1 (§115b: bo di mesh doi <= 0.2 mm, ctx 3DPW / OC tot hon).
+        # j3d_init = lift; khop / mau bi drop3d lay tu the mau hoc duoc (thay vai tro dien khop cua GCN cu).
+        self.prior_pose = nn.Parameter(torch.zeros(1, N_JOINT, 3))
 
         # Buoc 4: embed token khop thuan xuong
         self.content = nn.Sequential(nn.Linear(7, dim), nn.LayerNorm(dim), nn.GELU(), nn.Linear(dim, dim))
@@ -240,22 +226,8 @@ class SkeletonFirst(nn.Module):
         jre_pred = torch.sigmoid(self.jre_head(jre_in))                              # (B, 17, 2) = (r3D, r2D)
         w3d = keep3d * jre_pred[..., 0:1].detach()                                   # r3D (khop drop3d -> 0)
 
-        # 3) GCN cay xuong: phat tin x w3D (khop sai khong lan rac), nhan tin x (1 + (1 - w3D)) (khop yeu duoc do)
-        lift_m = lift.float() * keep3d
-        h = (self.node_in(torch.cat([lift_m, std3 * keep3d, keep3d], dim=-1))
-             + self.gcn_jid.weight[None] + (1.0 - keep3d) * self.miss3d_tok)          # (B, 17, D)
-        if self.gcn_mode == 'kin_attn':
-            h = self.kin_gcn(h, w3d)
-        else:
-            A = self.adj.to(h.dtype)
-            for norm, msg, upd in zip(self.gcn_norm, self.gcn_msg, self.gcn_upd):
-                hn = norm(h)
-                m = msg(hn) * w3d                                                    # (B, 17, D)
-                num = torch.einsum('ji,bid->bjd', A, m)
-                den = torch.einsum('ji,bi->bj', A, w3d[..., 0])[..., None] + 1e-3
-                agg = (num / den) * (1.0 + (1.0 - w3d))
-                h = h + upd(torch.cat([hn, agg], dim=-1))
-        j3d_init = lift_m + self.delta_init(h)
+        # 3) [SF-lean §123] j3d_init = lift (khop drop3d -> tu the mau hoc duoc), khong GCN
+        j3d_init = lift.float() * keep3d + (1.0 - keep3d) * self.prior_pose.float()
         j3d_init = j3d_init - j3d_init[:, 0:1]                                       # (B, 17, 3) met, root-relative
 
         # 4) Token khop thuan xuong: LN(MLP([j3d_init, r3D, std3]) + joint_id + cam_j)
@@ -347,103 +319,87 @@ class SFFusionBlock(nn.Module):
 
 
 class CleanHyperGCNLayer(AdaptiveHyperGCNLayer):
-    """HyperGCN ban sach: giu nguyen 3 nhanh (16 xuong, 10 bo phan, 5 chuoi chi) cua AdaptiveHyperGCNLayer;
-    cong g = sigmoid(MLP([LN(token), j3d])) (bo uvd / conf2d / r_rel); them nhanh 6 cap doi xung trai <-> phai."""
+    """[SF-lean §123] HyperGCN gon: nhanh xuong (attention tren ke xuong) + 5 chuoi chi (body) + 6 cap doi xung.
+    BO cong g (§113b: g ~ 0.63 deu, thay hang so khong xau) va nhanh 10 bo phan (§113b: tat thi mesh tot hon 0.8-1.0)."""
 
     def __init__(self, dim, num_heads=4):
         super().__init__(dim, num_heads=num_heads, use_rr_hgcn=False)
-        self.conf_gate = nn.Sequential(nn.Linear(dim + 3, dim // 2), nn.SiLU(inplace=True), nn.Linear(dim // 2, dim))
-        nn.init.zeros_(self.conf_gate[-1].weight)
-        nn.init.constant_(self.conf_gate[-1].bias, 1.0)
+        del self.conf_gate, self.part_in, self.part_mlp                              # khong dung nua
         idx, msk = sym_partner()
         self.register_buffer('sym_idx', idx, persistent=False)
         self.register_buffer('sym_mask', msk, persistent=False)
         self.sym_v = nn.Linear(dim, dim)
-        self.fuse_out = nn.Sequential(nn.LayerNorm(4 * dim), nn.Linear(4 * dim, dim))
+        self.fuse_out = nn.Sequential(nn.LayerNorm(3 * dim), nn.Linear(3 * dim, dim))
 
-    def forward(self, jt, j3d, r=None):
+    def forward(self, jt):
         B, J, D = jt.shape
         h = self.norm_in(jt)
-        g = torch.sigmoid(self.conf_gate(torch.cat([h, j3d.to(h.dtype)], dim=-1)))   # (B, 17, D)
-        if r is not None:
-            g = g * r.to(g.dtype)                     # (sf_layer_rr) khop anh xac nhan gui manh, khop dang ngo nhan nhieu
-        g_scalar = g.mean(dim=-1, keepdim=True)
-        hg = h * g
 
-        q = self.q_bone(hg).reshape(B, J, self.num_heads, self.head_dim).transpose(1, 2)
-        k = self.k_bone(hg).reshape(B, J, self.num_heads, self.head_dim).transpose(1, 2)
-        v = self.v_bone(hg).reshape(B, J, self.num_heads, self.head_dim).transpose(1, 2)
+        q = self.q_bone(h).reshape(B, J, self.num_heads, self.head_dim).transpose(1, 2)
+        k = self.k_bone(h).reshape(B, J, self.num_heads, self.head_dim).transpose(1, 2)
+        v = self.v_bone(h).reshape(B, J, self.num_heads, self.head_dim).transpose(1, 2)
         scores = (q @ k.transpose(-2, -1)) * (self.head_dim ** -0.5)
-        if r is not None:
-            # (sf_layer_rr) softmax don chu y sang khop gui tin cay: + log r cua khop gui (cot)
-            scores = scores + torch.log(r[..., 0].float().clamp_min(1e-3)).to(scores.dtype)[:, None, None, :]
         scores = scores.masked_fill(~self.bone_mask[None, None], float('-inf'))
         w_dyn = torch.sigmoid(self.alpha_dyn)
         attn = (1.0 - w_dyn) * self.bone_adj[None, None].to(h.dtype) + w_dyn * torch.softmax(scores, dim=-1)
         out_bone = (attn @ v).transpose(1, 2).reshape(B, J, D)
 
-        wp = self.Hp_mask[None].to(h.dtype) * (g_scalar + 1e-3)
-        wp_norm = wp / wp.sum(dim=1, keepdim=True).clamp_min(1e-6)
-        part_tok = torch.einsum('bje,bjd->bed', wp_norm, self.part_in(hg))
-        part_tok = part_tok + self.part_mlp(part_tok)
-        hp_back = self.Hp_mask.to(h.dtype) / self.Hp_mask.sum(dim=-1, keepdim=True).clamp_min(1.0).to(h.dtype)
-        out_part = torch.einsum('je,bed->bjd', hp_back, part_tok)
-
-        wb = self.Hb_mask[None].to(h.dtype) * (g_scalar + 1e-3)
-        wb_norm = wb / wb.sum(dim=1, keepdim=True).clamp_min(1e-6)
-        body_tok = torch.einsum('bje,bjd->bed', wb_norm, self.body_in(hg))
+        # 5 chuoi chi: trung binh deu cac khop thuoc chuoi (khong con cong g)
+        hb = self.Hb_mask.to(h.dtype)                                                # (17, 5)
+        wb_norm = hb / hb.sum(dim=0, keepdim=True).clamp_min(1.0)
+        body_tok = torch.einsum('je,bjd->bed', wb_norm, self.body_in(h))
         body_tok = body_tok + self.body_mlp(body_tok)
-        hb_back = self.Hb_mask.to(h.dtype) / self.Hb_mask.sum(dim=-1, keepdim=True).clamp_min(1.0).to(h.dtype)
+        hb_back = hb / hb.sum(dim=-1, keepdim=True).clamp_min(1.0)
         out_body = torch.einsum('je,bed->bjd', hb_back, body_tok)
 
-        # (moi) doi xung: khop nhan tin tu khop cung ten ben kia (da qua cong g ben gui)
-        out_sym = self.sym_v(hg)[:, self.sym_idx] * self.sym_mask.to(h.dtype)
+        # doi xung: khop nhan tin tu khop cung ten ben kia
+        out_sym = self.sym_v(h)[:, self.sym_idx] * self.sym_mask.to(h.dtype)
 
-        boost = 1.0 + 0.5 * (1.0 - g)
-        merged = self.fuse_out(torch.cat([out_bone, out_part * boost, out_body * boost, out_sym * boost], dim=-1))
+        merged = self.fuse_out(torch.cat([out_bone, out_body, out_sym], dim=-1))
         jt = jt + self.gamma1 * merged
         jt = jt + self.gamma2 * self.ffn(self.norm_ffn(jt))
-        return jt, body_tok, part_tok
+        return jt, body_tok
 
 
 class SFRefineStep(nn.Module):
-    """5b: HyperGCN sach -> j3d = j3d + delta (khong detach) -> phan hoi hinh hoc vao token."""
+    """[SF-lean §123] (HyperGCN neu use_hgcn) -> cap nhat khung xuong THEO XUONG thay delta tung khop:
+    moi xuong (cha -> con) doan p_lat = sigmoid(logit) va delta (3); dz_moi = dz * (1 - 2 p_lat) roi + delta;
+    dung lai 17 khop theo cay tu Pelvis. Ly do: §118b-§119b loi chinh cua lifter la DAU do sau tung xuong,
+    cong delta tung khop (khoi tao ~0) khong co 'nut' lat dau. logit duoc giam sat BCE (base.py _sf_sign_loss)."""
 
-    def __init__(self, dim, layer_rr=False):
+    def __init__(self, dim, use_hgcn=True):
         super().__init__()
-        self.layer_rr = bool(layer_rr)
-        if self.layer_rr:
-            # (sf_layer_rr, §76b nang cap 2) cham lai r3D sau fusion: logit(r_l) = logit(r_{l-1}) + MLP(...)
-            self.rr_norm = nn.LayerNorm(dim)
-            self.rr_head = nn.Sequential(nn.Linear(dim + 3, dim // 2), nn.GELU(), nn.Linear(dim // 2, 1))
-            nn.init.zeros_(self.rr_head[-1].weight)                                     # luc dau r_l = r_{l-1}
-            nn.init.zeros_(self.rr_head[-1].bias)
-        self.hyper_gcn = CleanHyperGCNLayer(dim)
-        self.delta_3d_head = nn.Sequential(nn.Linear(dim + 3, dim // 2), nn.GELU(), nn.Linear(dim // 2, 3))
-        nn.init.normal_(self.delta_3d_head[-1].weight, std=1e-3)
-        nn.init.zeros_(self.delta_3d_head[-1].bias)
+        self.use_hgcn = bool(use_hgcn)
+        if self.use_hgcn:
+            self.hyper_gcn = CleanHyperGCNLayer(dim)
+        self.register_buffer('bone_p', torch.tensor([p for p, _ in H36M_BONES], dtype=torch.long), persistent=False)
+        self.register_buffer('bone_c', torch.tensor([c for _, c in H36M_BONES], dtype=torch.long), persistent=False)
+        self.bone_norm = nn.LayerNorm(2 * dim)
+        self.bone_head = nn.Sequential(nn.Linear(2 * dim + 3, dim // 2), nn.GELU(), nn.Linear(dim // 2, 4))
+        nn.init.normal_(self.bone_head[-1].weight, std=1e-3)
+        nn.init.zeros_(self.bone_head[-1].bias)
+        with torch.no_grad():
+            self.bone_head[-1].bias[0] = -4.0                                        # luc dau p_lat ~ 0.018
         self.geom_feedback = nn.Sequential(nn.Linear(3, dim), nn.GELU(), nn.Linear(dim, dim))
         nn.init.zeros_(self.geom_feedback[-1].weight)
         nn.init.zeros_(self.geom_feedback[-1].bias)
 
-    def forward(self, joint_tok, j3d, r_prev=None, return_part=False):
-        r, r_use = None, None
-        if self.layer_rr:
-            rp = r_prev.float().clamp(1e-3, 1.0 - 1e-3)
-            logit = torch.log(rp) - torch.log1p(-rp)
-            r = torch.sigmoid(logit + self.rr_head(
-                torch.cat([self.rr_norm(joint_tok).float(), j3d.detach().float()], dim=-1)))   # (B, 17, 1)
-            r_use = r.detach()                       # r chi hoc tu nhan (sf_rr_layer_w); khong bi loss 3D day ve 0
-        joint_tok, body_tok, part_tok = self.hyper_gcn(joint_tok, j3d.detach(), r=r_use)   # cong chi doc j3d (detach)
-        delta = self.delta_3d_head(torch.cat([joint_tok.float(), j3d], dim=-1))
-        if self.layer_rr:
-            delta = (1.0 - r_use) * delta            # khop tin cay giu nguyen, khop dang ngo sua manh
-        j3d = j3d + delta
-        j3d = j3d - j3d[:, 0:1]
-        joint_tok = joint_tok + self.geom_feedback(j3d.detach().to(joint_tok.dtype))
-        if return_part:                              # [sf_head_g] Head G can them part_tok
-            return joint_tok, body_tok, j3d, r, part_tok
-        return joint_tok, body_tok, j3d, r
+    def forward(self, joint_tok, j3d, body_tok=None):
+        if self.use_hgcn:
+            joint_tok, body_tok = self.hyper_gcn(joint_tok)
+        j3d = j3d.float()
+        b = j3d[:, self.bone_c] - j3d[:, self.bone_p]                                # (B, 16, 3)
+        tok = torch.cat([joint_tok[:, self.bone_c], joint_tok[:, self.bone_p]], dim=-1)
+        o = self.bone_head(torch.cat([self.bone_norm(tok).float(), b.detach()], dim=-1))   # (B, 16, 4)
+        logit = o[..., 0]
+        p_flip = torch.sigmoid(logit)
+        b_new = torch.stack([b[..., 0], b[..., 1], b[..., 2] * (1.0 - 2.0 * p_flip)], dim=-1) + o[..., 1:]
+        J = [j3d.new_zeros(j3d.shape[0], 3)] + [None] * (N_JOINT - 1)
+        for k, (p, c) in enumerate(H36M_BONES):                                      # cha luon duoc dung truoc con
+            J[c] = J[p] + b_new[:, k]
+        j3d_new = torch.stack(J, dim=1)                                              # (B, 17, 3) root-relative
+        joint_tok = joint_tok + self.geom_feedback(j3d_new.detach().to(joint_tok.dtype))
+        return joint_tok, body_tok, j3d_new, logit, b[..., 2].detach()
 
 
 # ============================================================================================================
@@ -627,14 +583,15 @@ class SFHead(nn.Module):
         self.pos3d_mlp = nn.Sequential(nn.Linear(3, dim), nn.GELU(), nn.Linear(dim, dim))
         self.fusion_blocks = nn.ModuleList([SFFusionBlock(dim, use_bi_attn=use_bi_attn, dist_bias=dist_bias,
                                                           smpl_in_fusion=smpl_in_fusion) for _ in range(self.n_dec)])
-        self.refine_steps = nn.ModuleList([SFRefineStep(dim, layer_rr=layer_rr) for _ in range(self.n_dec)])
+        # [SF-lean §123] HyperGCN chi o tang dau va tang cuoi (§102 / §113b: L1-L2 khong dong gop cho khung xuong)
+        self.refine_steps = nn.ModuleList([SFRefineStep(dim, use_hgcn=(i == 0 or i == self.n_dec - 1))
+                                           for i in range(self.n_dec)])
+        # [SF-lean §123] diem doc anh: 17 khop + 2 diem tren moi xuong (1/3, 2/3)
+        self.register_buffer('rd_p', torch.tensor([p for p, _ in H36M_BONES], dtype=torch.long), persistent=False)
+        self.register_buffer('rd_c', torch.tensor([c for _, c in H36M_BONES], dtype=torch.long), persistent=False)
 
-        if self.head_g:
-            # [sf_head_g] Head G (camera fit dang dong + vong sua J_mesh - j3d); import trong ham de tranh vong import
-            from models.fusekin_sf2 import GHead
-            self.head = GHead(dim, vposer_ckpt=vposer_ckpt, n_fix=n_fix)
-        else:
-            self.head = PhysOrderHead(dim, vposer_ckpt=vposer_ckpt)
+        assert not (head_g or layer_rr or dist_bias), '[SF-lean] da bo head_g / layer_rr / dist_bias'
+        self.head = PhysOrderHead(dim, vposer_ckpt=vposer_ckpt)
         self.vposer = self.head.vposer
 
         for m in list(self.img_enc) + [b.joint_from_img for b in self.fusion_blocks]:
@@ -655,6 +612,12 @@ class SFHead(nn.Module):
         xy = (s * P.float() + t).clamp(-1.0 + 1e-4, 1.0 - 1e-4)
         wp_feat = torch.cat([torch.log(s[:, 0]), t[:, 0]], dim=-1)                   # (B, 3)
         return xy, wp_feat
+
+    def read_pts(self, xy):
+        """[SF-lean §123] Diem doc anh (B, 49, 2) in [-1, 1]: 17 khop + diem 1/3, 2/3 tren 16 xuong chieu 2D.
+        Tin hieu truoc / sau cua xuong (che nhau, thu ngan) nam DOC doan xuong, khong chi o dau khop (§119b)."""
+        a, b = xy[:, self.rd_p], xy[:, self.rd_c]
+        return torch.cat([xy, a + (b - a) / 3.0, a + (b - a) * (2.0 / 3.0)], dim=1)
 
     def qpos3d(self, j3d):
         return self.joint_qpos.weight[None] + self.pos3d_mlp(j3d.detach().float())
@@ -684,62 +647,46 @@ class SFHead(nn.Module):
                                                is_train=is_train, keep_s=keep_s)
         w_ref = 1.0 / torch.exp(ref_logb.float()).clamp_min(0.25) ** 2              # (B, 17) nhu _wp_reproj_residual
 
-        # GD 2: 4 tang [5a fusion | 5b HyperGCN sach + cap nhat j3d]
+        # GD 2: n_dec tang [fusion doc anh (khop + diem doc xuong) | (HyperGCN o L0, L cuoi) + cap nhat theo xuong]
         smpl_tok = self.smpl_tgt.expand(B, -1, -1)
         smpl_pos = self.smpl_qpos.weight[None].expand(B, -1, -1)
         j3d = j3d_init
         xy, wp_feat = self.project(j3d, ref_xy, w_ref)
         rp_xys = [xy]
-        j17_layers, hist_params = [], []
-        r_cur = aux['w3d']                                                           # r3D GD1 (detach, drop3d -> 0)
-        rr_layers, rr_j3d_in = [], []
+        j17_layers, hist_params, sign_logits, sign_bz = [], [], [], []
+        body_tok = None
         params = None
         for i in range(self.n_dec):
+            uv = (self.read_pts(xy) + 1.0) * 0.5                                     # (B, 49, 2) in (0, 1)
             if self.ccff and i == self.ccff_n32_layer:
-                sample_feat, sample_pos = self.f32_sampler(f32_feat, (xy + 1.0) * 0.5)   # [§113] N32 tai chieu_2D(j3d)
+                sample_feat, sample_pos = self.f32_sampler(f32_feat, uv)              # [§113] N32
             else:
-                sample_feat, sample_pos = self.f16_sampler(f16_feat, (xy + 1.0) * 0.5)  # F16 tai chieu_2D(j3d)
+                sample_feat, sample_pos = self.f16_sampler(f16_feat, uv)              # F16 / N16
             qpos_2d = sine_pos_pts(xy, D, h, w).to(joint_tok.dtype)
             smpl_tok, joint_tok, mem2d = self.fusion_blocks[i](
                 smpl_tok, joint_tok, smpl_pos, self.qpos3d(j3d), qpos_2d, mem2d, mpos2d, sample_feat, sample_pos,
                 xy=xy, hw=(h, w))
-            j3d_in = j3d
-            if self.head_g:
-                joint_tok, body_tok, j3d, r_new, part_tok = self.refine_steps[i](joint_tok, j3d, r_cur,
-                                                                                 return_part=True)
-            else:
-                joint_tok, body_tok, j3d, r_new = self.refine_steps[i](joint_tok, j3d, r_cur)
-            if r_new is not None:
-                rr_layers.append(r_new[..., 0])
-                rr_j3d_in.append(j3d_in.detach())
-                r_cur = r_new.detach()
+            joint_tok, body_tok, j3d, s_logit, s_bz = self.refine_steps[i](joint_tok, j3d, body_tok)
+            sign_logits.append(s_logit)
+            sign_bz.append(s_bz)
             j17_layers.append(j3d)
             xy, wp_feat = self.project(j3d, ref_xy, w_ref)
             rp_xys.append(xy)
             last = (i == self.n_dec - 1)
             if last or is_train:
                 # GD 3: head 1 lan o tang cuoi; luc train ap phu (chung trong so) o tang giua chi de tinh loss
-                if self.head_g:
-                    # [sf_head_g] Head G tra thang dict da giai ma (VPoser + SMPL + camera dang dong)
-                    p_i = self.head(self, body_tok, part_tok, j3d, mem2d, mpos2d, r_cur, ref_xy, w_ref, cam_r,
-                                    cam_bbox, is_train)
-                else:
-                    qpos_2d_new = sine_pos_pts(xy, D, h, w).to(joint_tok.dtype)
-                    p_i = self.head(smpl_tok, smpl_pos, joint_tok, qpos_2d_new, body_tok, j3d, mem2d, mpos2d,
-                                    wp_feat, cam_r, cam_c)
+                qpos_2d_new = sine_pos_pts(xy, D, h, w).to(joint_tok.dtype)
+                p_i = self.head(smpl_tok, smpl_pos, joint_tok, qpos_2d_new, body_tok, j3d, mem2d, mpos2d,
+                                wp_feat, cam_r, cam_c)
                 if last:
                     params = p_i
                 else:
                     hist_params.append(p_i)
 
         # GD 4: VPoser + SMPL
-        if self.head_g:
-            result = params                                                          # [sf_head_g] da giai ma
-            result['refine_history'] = hist_params if is_train else []
-        else:
-            result = self.head.decode(self, params, is_train=is_train, cam_bbox=cam_bbox)
-            result['refine_history'] = [self.head.decode(self, p, is_train=is_train, cam_bbox=cam_bbox)
-                                        for p in hist_params] if is_train else []
+        result = self.head.decode(self, params, is_train=is_train, cam_bbox=cam_bbox)
+        result['refine_history'] = [self.head.decode(self, p, is_train=is_train, cam_bbox=cam_bbox)
+                                    for p in hist_params] if is_train else []
         result['ctx_3d'] = j17_layers[-1]
         result['privileged_3d'] = j17_layers[-1]
         result['lifted_joints_3d'] = lift.detach()
@@ -747,6 +694,8 @@ class SFHead(nn.Module):
         result['feat_global'] = smpl_tok.mean(dim=1)
         result['sf_j3d_init'] = j3d_init
         result['sf_j3d_layers'] = j17_layers
+        result['sf_sign_logits'] = torch.stack(sign_logits, dim=1)                   # (B, L, 16) [SF-lean]
+        result['sf_sign_bz'] = torch.stack(sign_bz, dim=1)                           # (B, L, 16) dz xuong dau vao tang
         if is_train:
             # v9_reproj: tinh tren diem doc anh (= chieu j3d detach) -> chi de log, khong co gradient
             result['v9_rp_xy'] = torch.stack(rp_xys[1:], dim=1)                      # (B, L, 17, 2)
@@ -758,9 +707,6 @@ class SFHead(nn.Module):
             result['v10_op_xy'] = aux['xy_det'].detach()
             result['v10_op_vis'] = aux['vis'].detach()
             result['v10_w3d'] = aux['w3d'].detach()
-            if rr_layers:
-                result['sf_rr_layers'] = torch.stack(rr_layers, dim=1)                # (B, L, 17) r3D moi tang
-                result['sf_rr_j3d_in'] = torch.stack(rr_j3d_in, dim=1)                # (B, L, 17, 3) j3d dau vao tang
         return result
 
 

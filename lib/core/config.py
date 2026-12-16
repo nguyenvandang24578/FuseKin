@@ -596,6 +596,9 @@ cfg.MODEL.v3_pose2d_drop_prob = 0.05
 
 """ Train Detail """
 cfg.TRAIN = edict()
+# [SF-lean §123] BCE dau do sau tung xuong (moi tang GD2) + nguong |dz GT| (m) de tinh xuong
+cfg.TRAIN.sf_sign_w = 0.0
+cfg.TRAIN.sf_sign_min_dz = 0.03
 cfg.TRAIN.print_freq = 20
 cfg.TRAIN.batch_size = 32
 cfg.TRAIN.shuffle = True

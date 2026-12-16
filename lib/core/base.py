@@ -461,6 +461,44 @@ def _sf_rr_layer_loss(model_output, gt_pose_input, valid_joint):
     return loss, stats
 
 
+def _sf_sign_loss(model_output, gt_pose_input, valid_joint, valid_ps=None, ps_w=0.0):
+    """[SF-lean §123] BCE dau do sau tung xuong o moi tang GD2: nhan = 1 neu dau dz cua xuong DAU VAO tang khac dau
+    dz GT (can lat). Chi xuong co |dz GT| > TRAIN.sf_sign_min_dz va ca 2 dau khop hop le. valid_ps: mau 3D gia
+    (COCO / CrowdPose, §103) voi trong so ps_w. Tra (loss, stats); acc_in / acc_out = ti le dung dau truoc / sau tang."""
+    from models.img_lifter import H36M_BONES
+    pi = [p for p, _ in H36M_BONES]
+    ci = [c for _, c in H36M_BONES]
+    logit = model_output['sf_sign_logits'].float()                                     # (B, L, 16)
+    bz = model_output['sf_sign_bz'].float()                                            # (B, L, 16)
+    gt = gt_pose_input.float()
+    dzg = gt[:, ci, 2] - gt[:, pi, 2]                                                   # (B, 16)
+    thr = float(cfg.TRAIN.get('sf_sign_min_dz', 0.03))
+    sg = torch.sign(dzg)[:, None]                                                       # (B, 1, 16)
+    tgt = (torch.sign(bz) != sg).float()                                                # 1 = can lat
+    bce = F.binary_cross_entropy_with_logits(logit, tgt, reduction='none')              # (B, L, 16)
+
+    def bmask(vj):
+        vj = vj.float()
+        return (vj[:, ci] * vj[:, pi] * (dzg.abs() > thr).float())[:, None].expand_as(bce)
+
+    def red(m):
+        return (bce * m).sum() / m.sum().clamp_min(1.0)
+    m3 = bmask(valid_joint)
+    loss = red(m3)
+    if valid_ps is not None and ps_w > 0.0:
+        loss = loss + ps_w * red(bmask(valid_ps))
+    stats = {'sf_sign': float(loss)}
+    with torch.no_grad():
+        m = m3 > 0
+        n = m.float().sum().clamp_min(1.0)
+        s_in = torch.sign(bz)
+        s_out = s_in * torch.sign(1.0 - 2.0 * torch.sigmoid(logit))
+        stats['sf_sign_acc_in'] = float(((s_in == sg) & m).float().sum() / n)
+        stats['sf_sign_acc_out'] = float(((s_out == sg) & m).float().sum() / n)
+        stats['sf_sign_tgt'] = float((tgt * m.float()).sum() / n)
+    return loss, stats
+
+
 def _v9_gate_loss(model_output, gt_pose_input, valid_joint):
     """[H2 v9_gate] (2026-11-17, PLAN_H1H2.md muc 6): BCE giua cong g (B, 17) va nhan mem g* (detach).
     g* = e_s~^2 / (e_s~^2 + e_l~^2): e_s = loi j3d_s (ctx_3d), e_l = loi lifter, MOI KHOP j chuan hoa bang trung binh
@@ -1253,6 +1291,13 @@ class Student_Trainer:
             if sf_rr_w > 0.0 and 'sf_rr_layers' in model_output:
                 sf_rr_loss, sf_stats = _sf_rr_layer_loss(model_output, gt_pose_input, valid_joint)
                 loss = loss + sf_rr_w * sf_rr_loss
+            # [SF-lean §123] BCE dau do sau tung xuong moi tang
+            sign_w = float(cfg.TRAIN.get('sf_sign_w', 0.0))
+            if sign_w > 0.0 and 'sf_sign_logits' in model_output:
+                sg_loss, sg_stats = _sf_sign_loss(model_output, gt_pose_input, valid_joint,
+                                                  valid_ps if ps_skel_w > 0.0 else None, ps_skel_w)
+                loss = loss + sign_w * sg_loss
+                sf_stats.update(sg_stats)
             # [V11.2] Loss tu nhat quan khung xuong - mesh (J_h36m @ Mesh vs ctx_3d.detach()) & dieu hoa phan du 6D
             v11_stats = {}
             cons_w = float(cfg.MODEL.get('v11_consist_w', 0.0))
