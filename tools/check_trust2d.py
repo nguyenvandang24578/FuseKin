@@ -26,6 +26,12 @@ import sys
 sys.path.insert(0, './lib')
 sys.path.insert(0, './')
 sys.path.insert(0, './main')
+# gioi han so luong CPU (may aarch64 / OpenBLAS) -- phai dat TRUOC khi import numpy / torch
+os.environ['OMP_NUM_THREADS'] = '1'
+os.environ['OPENBLAS_NUM_THREADS'] = '1'
+os.environ['MKL_NUM_THREADS'] = '1'
+os.environ['VECLIB_MAXIMUM_THREADS'] = '1'  # cho Apple Accelerate / vecLib
+os.environ['NUMEXPR_NUM_THREADS'] = '1'
 import argparse
 import json
 

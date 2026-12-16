@@ -55,6 +55,7 @@ Ket qua: <out_dir>/static.txt, report.txt, stats.json, <set>_attn_{random,best,w
      khop con detector thay / sot; ctx (mesh) SUA bao nhieu % xuong lifter sai dau, PHA bao nhieu % xuong lifter dung dau.
      Muc tran biet dau: lap dau dz tung xuong theo GT (giu dx, dy, |dz|, dung lai theo cay xuong) cho lift va ctx ->
      MPJPE / PA 14 khop. Dung voi --sets va --train_sets.
+     (§119c) --sign_bins: them bang theo khoang |dz GT| (chung, cang tay, dui) + muc tran khi CHI sua xuong |dz| > moc.
      Neu mesh xuong gan ctx -> nut that la buoc khung xuong -> mesh.
 """
 import os, sys
@@ -89,6 +90,7 @@ parser.add_argument('--flip_bone_p', type=float, default=0.25, help='(§118) xac
 parser.add_argument('--flip_rot', type=float, default=0.0, help='(§118) xoay quanh truc doc +- do (0 = chi lat)')
 parser.add_argument('--sign_test', action='store_true', help='(§119) D6: ti le sai dau do sau tung xuong + muc tran biet dau')
 parser.add_argument('--sign_min_dz', type=float, default=0.03, help='(§119) chi tinh xuong co |dz GT| > nguong (m)')
+parser.add_argument('--sign_bins', type=str, default='0.03,0.08,0.15', help='(§119c) moc khoang |dz GT| (m)')
 args = parser.parse_args()
 os.environ['CUDA_VISIBLE_DEVICES'] = args.gpu
 
@@ -939,6 +941,7 @@ def run_sign(name, model, dev, train=False):
     ci = torch.tensor(SIGN_C, device=dev)
     pi = torch.tensor(SIGN_P, device=dev)
     thr = float(args.sign_min_dz)
+    bins = sorted(float(x) for x in args.sign_bins.split(',') if x.strip())            # [§119c]
     A = defaultdict(list)
     for inputs, targets, meta in loader:
         img = inputs['img'].to(dev).float()
@@ -965,7 +968,9 @@ def run_sign(name, model, dev, train=False):
             A[f'dz_{k}'].append((s17[:, ci, 2] - s17[:, pi, 2])[vm].cpu())
             if k == 'mesh':
                 continue
-            for tag, q in (('', s17), ('_fix', sign_fix(s17, gt17, thr))):
+            fixes = [('', s17), ('_fix', sign_fix(s17, gt17, thr))]
+            fixes += [(f'_fix{int(round(t * 100))}', sign_fix(s17, gt17, t)) for t in bins[1:]]   # [§119c]
+            for tag, q in fixes:
                 q14 = q[vm][:, ev]
                 A[f'e_{k}{tag}'].append((torch.norm(q14 - gt14, dim=-1).mean(-1) * 1000).cpu())
                 A[f'p_{k}{tag}'].append(pa_errors(q14, gt14).float().cpu())
@@ -996,9 +1001,22 @@ def run_sign(name, model, dev, train=False):
     res['nhom']['TAT CA'] = stat(torch.ones_like(valid))
     res['nhom']['khop con THAY'] = stat(d['vis'])
     res['nhom']['khop con SOT'] = stat(~d['vis'])
-    for k in ('lift', 'ctx'):
-        for tag in ('', '_fix'):
-            res['tran'][f'{k}{tag}'] = [float(d[f'e_{k}{tag}'].mean()), float(d[f'p_{k}{tag}'].mean())]
+    for key in d:
+        if key.startswith('e_'):
+            res['tran'][key[2:]] = [float(d[key].mean()), float(d['p_' + key[2:]].mean())]
+    # [§119c] theo khoang |dz GT|: chung, cang tay, dui
+    adz = d['dzg'].abs()
+    edges = bins + [float('inf')]
+    res['bins'] = {}
+    for gname, js in (('chung', None), ('cang tay', (13, 16)), ('dui', (2, 5))):
+        gsel = torch.ones_like(valid)
+        if js is not None:
+            gsel = torch.zeros_like(valid)
+            for j in js:
+                gsel[:, col[j]] = True
+        for lo, hi in zip(edges[:-1], edges[1:]):
+            lab = f'{gname} {lo * 100:.0f}-{hi * 100:.0f}cm' if hi < float('inf') else f'{gname} >{lo * 100:.0f}cm'
+            res['bins'][lab] = stat(gsel & (adz >= lo) & (adz < hi))
     return res
 
 
@@ -1013,6 +1031,18 @@ def report_sign(name, res):
     t = res['tran']
     log(f'Muc tran biet dau (14 khop MPJPE / PA): lift {t["lift"][0]:.2f} / {t["lift"][1]:.2f} -> {t["lift_fix"][0]:.2f} / '
         f'{t["lift_fix"][1]:.2f} | ctx {t["ctx"][0]:.2f} / {t["ctx"][1]:.2f} -> {t["ctx_fix"][0]:.2f} / {t["ctx_fix"][1]:.2f}')
+    if res.get('bins'):                                                       # [§119c]
+        log(f'-- theo khoang |dz GT| --')
+        log(f'{"khoang":20s} | {"n xuong":>7s} | {"sai dau %: lift":>15s} {"ctx":>6s} {"mesh":>6s} | '
+            f'{"ctx sua":>7s} {"pha":>5s} | {"mesh sua":>8s} {"pha":>5s}')
+        for g, o in res['bins'].items():
+            log(f'{g:20s} | {o["n"]:7d} | {o["sai_lift"]:15.1f} {o["sai_ctx"]:6.1f} {o["sai_mesh"]:6.1f} | '
+                f'{o["sua_ctx"]:7.1f} {o["pha_ctx"]:5.1f} | {o["sua_mesh"]:8.1f} {o["pha_mesh"]:5.1f}')
+        for k in ('lift', 'ctx'):
+            parts = [f'tat ca > {args.sign_min_dz * 100:.0f}cm {t[k + "_fix"][0]:.2f} / {t[k + "_fix"][1]:.2f}']
+            for key in sorted((x for x in t if x.startswith(k + '_fix') and x != k + '_fix'), key=lambda x: int(x[len(k) + 4:])):
+                parts.append(f'chi > {key[len(k) + 4:]}cm {t[key][0]:.2f} / {t[key][1]:.2f}')
+            log(f'Tran {k} (goc {t[k][0]:.2f} / {t[k][1]:.2f}): ' + ' | '.join(parts))
     log()
 
 
