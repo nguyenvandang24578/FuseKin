@@ -106,7 +106,7 @@ def run_set(name, model, dev):
         j = torch.einsum('jk,bkc->bjc', reg, mesh)
         return j - j[:, root:root + 1], j[:, root:root + 1]
 
-    S = {k: [] for k in ('img', 'aa', 'shape', 'z', 'ctx', 'gt', 'mesh', 'gap')}
+    S = {k: [] for k in ('img', 'aa', 'shape', 'z', 'ctx', 'gt', 'gtm', 'mesh', 'gap')}
     for inputs, targets, meta in loader:
         img = inputs['img'].to(dev).float()
         B = img.shape[0]
@@ -117,13 +117,15 @@ def run_set(name, model, dev):
         assert out.get('v10_vposer_z') is not None, 'model khong tra v10_vposer_z'
         ctx = out['ctx_3d'].float()
         ctx = ctx - ctx[:, root:root + 1]
-        gt, _ = j17(targets['smpl_mesh_cam'].to(dev).float())
+        gt_mesh = targets['smpl_mesh_cam'].to(dev).float()
+        gt, groot = j17(gt_mesh)                                                  # [vis GT] giu ca mesh GT
+        gtm = gt_mesh - groot
         mesh = out['smpl_mesh_cam'].float()
         m17, mroot = j17(mesh)
         gap = torch.norm(m17[:, ev] - ctx[:, ev], dim=-1).mean(-1) * 1000      # lech ctx <-> mesh (mm, 14 khop)
         for k, v in (('img', inputs['img']), ('aa', out['smpl_pose'].float().reshape(B, -1)),
                      ('shape', out['smpl_shape'].float()), ('z', out['v10_vposer_z'].float()), ('ctx', ctx),
-                     ('gt', gt), ('mesh', mesh - mroot), ('gap', gap)):
+                     ('gt', gt), ('gtm', gtm), ('mesh', mesh - mroot), ('gap', gap)):
             S[k].append(v.cpu())
     S = {k: torch.cat(v) for k, v in S.items()}
 
@@ -133,7 +135,7 @@ def run_set(name, model, dev):
     rest = order[args.num_worst:]
     rand = np.random.RandomState(args.seed + 1).choice(rest, min(args.num_rand, len(rest)), replace=False).tolist()
     sel = worst + rand
-    g = {k: S[k][sel].to(dev) for k in ('aa', 'shape', 'z', 'ctx', 'gt', 'mesh')}
+    g = {k: S[k][sel].to(dev) for k in ('aa', 'shape', 'z', 'ctx', 'gt', 'gtm', 'mesh')}
     fit = fit_vposer(sm, reg, root, g['aa'], g['shape'], g['z'], g['ctx'], args.fit_steps)
     _, froot = j17(fit)
     fit = fit - froot
@@ -154,7 +156,7 @@ def run_set(name, model, dev):
             'img': jpg_b64(S['img'][s].numpy()),
             'ctx': mm(g['ctx'][n].cpu()), 'gt': mm(g['gt'][n].cpu()),
             'mj': mm(m17[n].cpu()), 'fj': mm(f17[n].cpu()),
-            'mv': mm(g['mesh'][n].cpu()), 'fv': mm(fit[n].cpu()),
+            'mv': mm(g['mesh'][n].cpu()), 'fv': mm(fit[n].cpu()), 'gv': mm(g['gtm'][n].cpu()),
             'err': {k: [round(v[0][n], 1), round(v[1][n], 1)] for k, v in E.items()},
         })
     print(f'===> {name}: lech ctx <-> mesh TB {float(S["gap"].mean()):.1f} mm, lon nhat {float(S["gap"].max()):.1f} mm '
@@ -163,37 +165,46 @@ def run_set(name, model, dev):
 
 
 HTML = r"""<!DOCTYPE html>
-<html lang="vi"><head><meta charset="utf-8"><title>FuseKin ctx vs mesh</title>
+<html lang="vi"><head><meta charset="utf-8"><title>FuseKin ctx vs mesh vs GT</title>
 <style>
 body{font:14px system-ui,sans-serif;margin:12px;background:#f7f7f4;color:#222}
 .r{display:flex;flex-wrap:wrap;gap:10px;align-items:flex-start}
 .b{background:#fff;border:1px solid #ddd;border-radius:8px;padding:6px;text-align:center}
-canvas{width:360px;height:480px;cursor:grab;display:block;touch-action:none}
-table{border-collapse:collapse;margin-top:8px;background:#fff}td,th{border:1px solid #ddd;padding:3px 8px;text-align:right}
+canvas{width:340px;height:460px;cursor:grab;display:block;touch-action:none}
+p label{margin-right:12px}
+table{border-collapse:collapse;margin-top:8px;background:#fff;display:inline-table;vertical-align:top;margin-right:10px}
+td,th{border:1px solid #ddd;padding:3px 8px;text-align:right}
 </style></head><body>
 <p><select id="sel"></select>
-<label><input type="checkbox" id="cm" checked> <b style="color:#d0661c">mesh + 17 khớp</b></label>
-<label><input type="checkbox" id="cc" checked> <b style="color:#0a8f6a">khung xương ctx</b></label>
-<label><input type="checkbox" id="cg"> <b style="color:#6b55c9">GT</b></label>
+<label><input type="checkbox" id="cm" checked> mesh</label>
+<label><input type="checkbox" id="cc" checked> <b style="color:#0a8f6a">ctx</b></label>
+<label><input type="checkbox" id="cg"> <b style="color:#6b55c9">GT (khung 1, 2)</b></label>
 <label>độ đậm mesh <input type="range" id="al" min="0.1" max="1" step="0.05" value="0.55"></label></p>
+<p>Khung GT đè: <label><input type="checkbox" id="om" checked> <b style="color:#c4570f">khớp mesh mô hình</b></label>
+<label><input type="checkbox" id="oc"> <b style="color:#0a8f6a">ctx</b></label>
+<label><input type="checkbox" id="of"> <b style="color:#1f6fd1">khớp sau tối ưu</b></label>
+<span style="color:#666">(đường đen = độ lệch tới khớp GT; mọi thứ căn gốc Pelvis, chưa căn PA)</span></p>
 <div class="r">
-<div class="b">Ảnh crop<br><img id="im" width="300"></div>
+<div class="b">Ảnh crop<br><img id="im" width="280"></div>
 <div class="b">Sau VPoser (mô hình)<canvas id="a"></canvas></div>
 <div class="b">Sau tối ưu bám ctx (lúc test)<canvas id="b"></canvas></div>
+<div class="b">GT + của mình đè lên<canvas id="c"></canvas></div>
 </div>
 <div id="tb"></div>
 <script>
 const D=__DATA__;
 const P=[-1,0,1,2,0,4,5,0,7,8,9,8,11,12,8,14,15];
 const $=i=>document.getElementById(i);
+const OR=[110,130,60,100,30,60],GR=[95,110,95,100,150,90];
 let k=0,yaw=0,pit=0;
-function draw(cv,V,J,S){
-  const W=360,H=480,d=devicePixelRatio||1;cv.width=W*d;cv.height=H*d;
+// ve 1 khung: V = dinh mesh (hoac null), tint = mau mesh, layers = [{A, col, dash, to}]
+function draw(cv,V,tint,layers){
+  const W=340,H=460,d=devicePixelRatio||1;cv.width=W*d;cv.height=H*d;
   const c=cv.getContext('2d');c.scale(d,d);
   const cy=Math.cos(yaw),sy=Math.sin(yaw),cp=Math.cos(pit),sp=Math.sin(pit),s=H/2200;
   // toa do camera: x phai, y xuong, z ra xa
   const pr=(A,i)=>{const x=A[3*i],y=A[3*i+1],z=A[3*i+2],X=x*cy+z*sy,Z=-x*sy+z*cy,Y=y*cp-Z*sp,Z2=y*sp+Z*cp;return[W/2+X*s,H/2+Y*s,Z2]};
-  if($('cm').checked){
+  if(V&&$('cm').checked){
     const n=V.length/3,p=new Array(n);for(let i=0;i<n;i++)p[i]=pr(V,i);
     const F=D.faces,T=[];
     for(let i=0;i<F.length;i+=3){const a=p[F[i]],b=p[F[i+1]],e=p[F[i+2]];
@@ -203,34 +214,46 @@ function draw(cv,V,J,S){
     T.sort((x,y)=>y[0]-x[0]);
     const o=document.createElement('canvas');o.width=cv.width;o.height=cv.height;
     const q=o.getContext('2d');q.scale(d,d);
-    for(const t of T){const L=t[4];q.fillStyle=q.strokeStyle=`rgb(${110+130*L|0},${60+100*L|0},${30+60*L|0})`;
+    for(const t of T){const L=t[4];q.fillStyle=q.strokeStyle=`rgb(${tint[0]+tint[1]*L|0},${tint[2]+tint[3]*L|0},${tint[4]+tint[5]*L|0})`;
       q.beginPath();q.moveTo(t[1][0],t[1][1]);q.lineTo(t[2][0],t[2][1]);q.lineTo(t[3][0],t[3][1]);q.closePath();q.fill();q.stroke()}
     c.globalAlpha=+$('al').value;c.drawImage(o,0,0,W,H);c.globalAlpha=1;
   }
-  const sk=(A,col,dash)=>{c.strokeStyle=c.fillStyle=col;c.lineWidth=2.5;c.setLineDash(dash);
-    for(let i=1;i<17;i++){const a=pr(A,i),b=pr(A,P[i]);c.beginPath();c.moveTo(a[0],a[1]);c.lineTo(b[0],b[1]);c.stroke()}
-    c.setLineDash([]);for(let i=0;i<17;i++){const a=pr(A,i);c.beginPath();c.arc(a[0],a[1],3,0,7);c.fill()}};
-  if($('cg').checked)sk(S.gt,'#6b55c9',[4,4]);
-  if($('cm').checked)sk(J,'#a84a0a',[]);
-  if($('cc').checked){sk(S.ctx,'#0a8f6a',[]);
-    c.strokeStyle='#000';c.lineWidth=1;for(let i=0;i<17;i++){const a=pr(J,i),b=pr(S.ctx,i);c.beginPath();c.moveTo(a[0],a[1]);c.lineTo(b[0],b[1]);c.stroke()}}
+  for(const L of layers){
+    c.strokeStyle=c.fillStyle=L.col;c.lineWidth=2.5;c.setLineDash(L.dash||[]);
+    for(let i=1;i<17;i++){const a=pr(L.A,i),b=pr(L.A,P[i]);c.beginPath();c.moveTo(a[0],a[1]);c.lineTo(b[0],b[1]);c.stroke()}
+    c.setLineDash([]);for(let i=0;i<17;i++){const a=pr(L.A,i);c.beginPath();c.arc(a[0],a[1],3,0,7);c.fill()}
+    if(L.to){c.strokeStyle='#000';c.lineWidth=1;
+      for(let i=0;i<17;i++){const a=pr(L.A,i),b=pr(L.to,i);c.beginPath();c.moveTo(a[0],a[1]);c.lineTo(b[0],b[1]);c.stroke()}}
+  }
 }
 function table(S){
-  const dist=(A,i)=>Math.hypot(A[3*i]-S.ctx[3*i],A[3*i+1]-S.ctx[3*i+1],A[3*i+2]-S.ctx[3*i+2]);
+  const dist=(A,B,i)=>Math.hypot(A[3*i]-B[3*i],A[3*i+1]-B[3*i+1],A[3*i+2]-B[3*i+2]);
   const e=S.err;
   let h='<table><tr><th>so với GT, 14 khớp (mm)</th><th>MPJPE</th><th>PA</th></tr>';
   for(const [n,t] of [['ctx','khung xương ctx'],['mesh','mesh mô hình'],['fit','mesh sau tối ưu']])h+=`<tr><td>${t}</td><td>${e[n][0]}</td><td>${e[n][1]}</td></tr>`;
-  h+='</table><table><tr><th>khớp</th><th>lệch ctx ↔ mesh mô hình (mm)</th><th>ctx ↔ sau tối ưu (mm)</th></tr>';
-  [...Array(17).keys()].sort((a,b)=>dist(S.mj,b)-dist(S.mj,a)).forEach(i=>h+=`<tr><td>${D.names[i]}</td><td>${dist(S.mj,i).toFixed(0)}</td><td>${dist(S.fj,i).toFixed(0)}</td></tr>`);
-  $('tb').innerHTML=h+'</table>';
+  h+='</table><table><tr><th>khớp (xếp theo mesh ↔ GT)</th><th>mesh ↔ GT</th><th>ctx ↔ GT</th><th>sau tối ưu ↔ GT</th><th>mesh ↔ ctx</th></tr>';
+  [...Array(17).keys()].sort((a,b)=>dist(S.mj,S.gt,b)-dist(S.mj,S.gt,a)).forEach(i=>{
+    const m=dist(S.mj,S.gt,i),x=dist(S.ctx,S.gt,i),f=dist(S.fj,S.gt,i);
+    const best=Math.min(m,x,f),b=v=>v===best?`<b>${v.toFixed(0)}</b>`:v.toFixed(0);
+    h+=`<tr><td>${D.names[i]}</td><td>${b(m)}</td><td>${b(x)}</td><td>${b(f)}</td><td>${dist(S.mj,S.ctx,i).toFixed(0)}</td></tr>`});
+  $('tb').innerHTML=h+'</table><p style="color:#666">mm, căn gốc Pelvis; đậm = gần GT nhất trong 3 cái.</p>';
 }
-function render(){const S=D.samples[k];draw($('a'),S.mv,S.mj,S);draw($('b'),S.fv,S.fj,S)}
+function render(){
+  const S=D.samples[k],G=$('cg').checked?[{A:S.gt,col:'#6b55c9',dash:[4,4]}]:[];
+  const side=(V,J)=>draw(V===S.mv?$('a'):$('b'),V,OR,[...G,...($('cm').checked?[{A:J,col:'#a84a0a'}]:[]),
+    ...($('cc').checked?[{A:S.ctx,col:'#0a8f6a',to:J}]:[])]);
+  side(S.mv,S.mj);side(S.fv,S.fj);
+  draw($('c'),S.gv,GR,[{A:S.gt,col:'#6b55c9'},
+    ...($('om').checked?[{A:S.mj,col:'#c4570f',to:S.gt}]:[]),
+    ...($('oc').checked?[{A:S.ctx,col:'#0a8f6a',to:S.gt}]:[]),
+    ...($('of').checked?[{A:S.fj,col:'#1f6fd1',to:S.gt}]:[])]);
+}
 function pick(i){k=i;$('im').src=D.samples[k].img;table(D.samples[k]);render()}
 D.samples.forEach((s,i)=>$('sel').add(new Option(s.name,i)));
 $('sel').onchange=e=>pick(+e.target.value);
-['cm','cc','cg','al'].forEach(i=>$(i).oninput=render);
+['cm','cc','cg','al','om','oc','of'].forEach(i=>$(i).oninput=render);
 let busy=false;
-for(const id of['a','b']){const cv=$(id);let p=null;
+for(const id of['a','b','c']){const cv=$(id);let p=null;
   cv.onpointerdown=e=>{p=[e.clientX,e.clientY];cv.setPointerCapture(e.pointerId)};
   cv.onpointerup=cv.onpointercancel=()=>p=null;
   cv.onpointermove=e=>{if(!p)return;yaw+=(e.clientX-p[0])*.01;pit+=(e.clientY-p[1])*.006;p=[e.clientX,e.clientY];
