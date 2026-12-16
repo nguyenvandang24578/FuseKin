@@ -1117,7 +1117,7 @@ def report_sign(name, res):
                 f'{o["sua_ctx"]:7.1f} {o["pha_ctx"]:5.1f} | {o["sua_mesh"]:8.1f} {o["pha_mesh"]:5.1f}')
         for k in ('lift', 'ctx'):
             parts = [f'tat ca > {args.sign_min_dz * 100:.0f}cm {t[k + "_fix"][0]:.2f} / {t[k + "_fix"][1]:.2f}']
-            for key in sorted((x for x in t if x.startswith(k + '_fix') and x != k + '_fix'), key=lambda x: int(x[len(k) + 4:])):
+            for key in sorted((x for x in t if x.startswith(k + '_fix') and x[len(k) + 4:].isdigit()), key=lambda x: int(x[len(k) + 4:])):
                 parts.append(f'chi > {key[len(k) + 4:]}cm {t[key][0]:.2f} / {t[key][1]:.2f}')
             log(f'Tran {k} (goc {t[k][0]:.2f} / {t[k][1]:.2f}): ' + ' | '.join(parts))
     if res.get('hyp'):                                                        # [§120]
