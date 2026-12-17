@@ -413,6 +413,10 @@ cfg.MODEL.sf_head_g = False
 cfg.MODEL.sf_ccff = False
 cfg.MODEL.sf_ccff_n32_layer = 2     # tang GD2 lay mau N32 (32x32) thay F16
 cfg.MODEL.sf_ccff_csp_n = 2         # so conv 3x3 trong moi khoi CSP
+# [sf_head_align_iters] (2026-12-18, nguoi dung duyet) So nhip van bu (root_6d, vposer_z) trong PhysOrderHead o tang
+#   cuoi theo sai lech 3D trong he chuan than R_root^T (J_h36m(mesh) - ctx.detach()), giu nguyen shape / cam va giu
+#   giam sat nhip 0 luc train de nuoi joint_tok. 0 = TAT (mac dinh, giu nguyen hanh vi va checkpoint sflean).
+cfg.MODEL.sf_head_align_iters = 0
 cfg.MODEL.v11_dim = 256
 cfg.MODEL.v11_enc_layers = 3
 cfg.MODEL.v11_dec_layers = 4

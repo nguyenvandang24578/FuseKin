@@ -1298,6 +1298,9 @@ class Student_Trainer:
                                                   valid_ps if ps_skel_w > 0.0 else None, ps_skel_w)
                 loss = loss + sign_w * sg_loss
                 sf_stats.update(sg_stats)
+            if 'sf_align_mm' in model_output:
+                sf_stats['sf_align_mm0'] = float(model_output['sf_align_mm0'].float().mean().item())
+                sf_stats['sf_align_mm'] = float(model_output['sf_align_mm'].float().mean().item())
             # [V11.2] Loss tu nhat quan khung xuong - mesh (J_h36m @ Mesh vs ctx_3d.detach()) & dieu hoa phan du 6D
             v11_stats = {}
             cons_w = float(cfg.MODEL.get('v11_consist_w', 0.0))
@@ -1447,7 +1450,11 @@ class Student_Trainer:
                  if 'v10_jre' in avg else '')
               + (f' | V11 cons(Mesh-ctx): {avg["v11_cons_mm"]:.2f} mm (loss {avg["v11_cons"]:.4f})'
                  if 'v11_cons_mm' in avg else '')
-              + (f' | res6d_reg: {avg["v11_res_reg"]:.4f}' if 'v11_res_reg' in avg else ''))
+              + (f' | res6d_reg: {avg["v11_res_reg"]:.4f}' if 'v11_res_reg' in avg else '')
+              + (f' | sf_sign: {avg["sf_sign"]:.4f} (acc {avg["sf_sign_acc_in"]:.3f}->{avg["sf_sign_acc_out"]:.3f}, '
+                 f'tgt {avg["sf_sign_tgt"]:.3f})' if 'sf_sign' in avg else '')
+              + (f' | align(mesh-ctx): {avg["sf_align_mm0"]:.1f}->{avg["sf_align_mm"]:.1f} mm'
+                 if 'sf_align_mm' in avg else ''))
         if 'v9_j29_all' in avg or 'v9_gate_bce' in avg or 'v9_vis' in avg:      # H1a / H2 / H2b (2026-11-17)
             print('  H1/H2:'
                   + (f' J29 29 diem: loss {avg["v9_j29_all"]:.4f}, loi lop cuoi {avg["v9_j29_all_mm"]:.1f} mm, '

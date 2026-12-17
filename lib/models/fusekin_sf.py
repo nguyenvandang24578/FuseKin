@@ -455,12 +455,16 @@ class CCFF(nn.Module):
 # GD 3: Head SMPL phan tach theo thu tu vat ly (1 lan; luc train ap phu o tang giua)
 # ============================================================================================================
 class PhysOrderHead(nn.Module):
-    """Root -> Pose (R_root^T x j3d, + doc [joint_tok | mem2d]) -> Shape (do dai xuong + doc mem2d) -> Camera (neo chieu)."""
+    """Root -> Pose (R_root^T x j3d, + doc [joint_tok | mem2d]) -> Shape (do dai xuong + doc mem2d) -> Camera (neo chieu).
+    [sf_head_align_iters]: o tang cuoi, van bu them align_iters nhip tren (root_6d, vposer_z) theo sai lech 3D trong
+    he chuan than R_cur^T (J_h36m(mesh) - ctx.detach()), giu nguyen shape / cam."""
 
-    def __init__(self, dim, vposer_ckpt=''):
+    def __init__(self, dim, vposer_ckpt='', align_iters=0):
         super().__init__()
+        import os
         import numpy as np
         n_bones = len(H36M_BONES)
+        self.align_iters = int(align_iters)
         self.register_buffer('bone_p_idx', torch.tensor([p for p, _ in H36M_BONES], dtype=torch.long), persistent=False)
         self.register_buffer('bone_c_idx', torch.tensor([c for _, c in H36M_BONES], dtype=torch.long), persistent=False)
         self.register_buffer('torso_idx', torch.tensor(TORSO_HIP_IDX, dtype=torch.long), persistent=False)
@@ -497,7 +501,58 @@ class PhysOrderHead(nn.Module):
             nn.init.normal_(m.weight, std=1e-3)
             nn.init.zeros_(m.bias)
 
-    def forward(self, smpl_tok, smpl_pos, joint_tok, qpos_2d, body_tok, j3d, mem2d, mpos2d, wp_feat, cam_r, cam_c):
+        if self.align_iters > 0:
+            reg_path = os.path.join(cfg.DATASET.jotr_data_root, 'Human36M', 'J_regressor_h36m_correct.npy')
+            self.register_buffer('j_h36m', torch.from_numpy(np.load(reg_path).astype('float32')), persistent=False)
+            self.register_buffer('ident_root6d', torch.eye(3, dtype=torch.float32)[:, :2].reshape(1, 6),
+                                 persistent=False)
+            in_al = (N_JOINT + n_bones) * 3 + VPOSER_DIM + dim
+            self.align_mlp = nn.Sequential(
+                nn.Linear(in_al, dim), nn.LayerNorm(dim), nn.GELU(),
+                nn.Linear(dim, dim), nn.LayerNorm(dim), nn.GELU(),
+            )
+            self.align_root = nn.Linear(dim, 6)
+            self.align_vposer = nn.Linear(dim, VPOSER_DIM)
+            for m in (self.align_root, self.align_vposer):                           # luc dau = khong sua (bang nhip 0)
+                nn.init.zeros_(m.weight)
+                nn.init.zeros_(m.bias)
+
+    def align(self, root_6d, vposer_z, shape, vz_h, j3d, human_layer):
+        """Van bu (root_6d, vposer_z) trong he chuan than theo sai lech J_h36m(mesh) - ctx.detach(); giu shape."""
+        B = j3d.shape[0]
+        ctx_tgt = (j3d.float() - j3d[:, 0:1].float()).detach()
+        sh_det = shape.detach().float()
+        zero_t = ctx_tgt.new_zeros(B, 3)
+        vz_ctx = vz_h.float()
+        err0_mm = None
+        for it in range(self.align_iters):
+            R_cur = rot6d_to_rotmat(root_6d.float()).reshape(B, 3, 3)
+            root_aa = rotmat_to_aa_safe(R_cur).reshape(B, 1, 3)
+            body_aa = self.vposer(vposer_z.float())
+            aa = torch.cat([root_aa, body_aa.float()], dim=1).reshape(B, 72)
+            m_cur, _ = human_layer(aa, sh_det, zero_t)
+            j17_cur = torch.einsum('jv,bvc->bjc', self.j_h36m, m_cur)
+            j17_cur = j17_cur - j17_cur[:, 0:1]
+            if it == 0:
+                with torch.no_grad():
+                    err0_mm = torch.norm(j17_cur - ctx_tgt, dim=-1).mean(dim=-1) * 1000.0
+            jm_c = torch.einsum('bji,bkj->bki', R_cur, j17_cur)
+            jc_c = torch.einsum('bji,bkj->bki', R_cur, ctx_tgt)
+            e_pos = (jm_c - jc_c) * 10.0                                             # don vi dm trong he chuan than
+            bm = jm_c[:, self.bone_c_idx] - jm_c[:, self.bone_p_idx]
+            um = bm / torch.norm(bm, dim=-1, keepdim=True).clamp_min(1e-6)
+            bc = jc_c[:, self.bone_c_idx] - jc_c[:, self.bone_p_idx]
+            uc = bc / torch.norm(bc, dim=-1, keepdim=True).clamp_min(1e-6)
+            e_dir = um - uc
+            h_al = self.align_mlp(torch.cat([e_pos.flatten(1), e_dir.flatten(1), vposer_z.float(), vz_ctx], dim=1))
+            dR = rot6d_to_rotmat(self.ident_root6d + self.align_root(h_al))
+            R_new = torch.bmm(R_cur, dR)                                             # nhan phai dR_local bat bien goc camera
+            root_6d = R_new[:, :, :2].reshape(B, 6)
+            vposer_z = vposer_z.float() + self.align_vposer(h_al)
+        return root_6d, vposer_z, err0_mm
+
+    def forward(self, smpl_tok, smpl_pos, joint_tok, qpos_2d, body_tok, j3d, mem2d, mpos2d, wp_feat, cam_r, cam_c,
+                return_vz_h=False):
         B = j3d.shape[0]
         pose_tok, shape_tok, cam_tok = smpl_tok[:, 0:1], smpl_tok[:, 1:2], smpl_tok[:, 2:3]
         pp, sp, cp = smpl_pos[:, 0:1], smpl_pos[:, 1:2], smpl_pos[:, 2:3]
@@ -528,6 +583,8 @@ class PhysOrderHead(nn.Module):
         # (4) Camera: neo chieu weak-perspective (detach) + doc nhe mem2d + cam_c
         cam_rd = self.cam_read(cam_tok, cp, mem2d, mpos2d)[:, 0]
         cam = self.cam_out(cam_rd + self.wp_to_cam(wp_feat.detach()) + cam_c)       # (B, 3) = [tx, ty, gamma]
+        if return_vz_h:
+            return (root_6d, vposer_z, shape, cam), vz_h
         return root_6d, vposer_z, shape, cam
 
     def decode(self, owner, params, is_train, cam_bbox=None):
@@ -554,7 +611,7 @@ class SFHead(nn.Module):
                  use_cam_bbox=True, proj_grad=True, use_bi_attn=True,
                  drop3d_sample=0.2, drop3d_joint=0.1, rr_corrupt_prob=0.3, n_gcn=2,
                  gcn_mode='plain', layer_rr=False, dist_bias=False, smpl_in_fusion=True, head_g=False, n_fix=0,
-                 ccff=False, ccff_n32_layer=2, ccff_csp_n=2):
+                 ccff=False, ccff_n32_layer=2, ccff_csp_n=2, align_iters=0):
         super().__init__()
         self.dim = int(dim)
         self.head_g = bool(head_g)
@@ -591,7 +648,7 @@ class SFHead(nn.Module):
         self.register_buffer('rd_c', torch.tensor([c for _, c in H36M_BONES], dtype=torch.long), persistent=False)
 
         assert not (head_g or layer_rr or dist_bias), '[SF-lean] da bo head_g / layer_rr / dist_bias'
-        self.head = PhysOrderHead(dim, vposer_ckpt=vposer_ckpt)
+        self.head = PhysOrderHead(dim, vposer_ckpt=vposer_ckpt, align_iters=align_iters)
         self.vposer = self.head.vposer
 
         for m in list(self.img_enc) + [b.joint_from_img for b in self.fusion_blocks]:
@@ -656,6 +713,7 @@ class SFHead(nn.Module):
         j17_layers, hist_params, sign_logits, sign_bz = [], [], [], []
         body_tok = None
         params = None
+        align_mm0 = None
         for i in range(self.n_dec):
             uv = (self.read_pts(xy) + 1.0) * 0.5                                     # (B, 49, 2) in (0, 1)
             if self.ccff and i == self.ccff_n32_layer:
@@ -676,17 +734,32 @@ class SFHead(nn.Module):
             if last or is_train:
                 # GD 3: head 1 lan o tang cuoi; luc train ap phu (chung trong so) o tang giua chi de tinh loss
                 qpos_2d_new = sine_pos_pts(xy, D, h, w).to(joint_tok.dtype)
-                p_i = self.head(smpl_tok, smpl_pos, joint_tok, qpos_2d_new, body_tok, j3d, mem2d, mpos2d,
-                                wp_feat, cam_r, cam_c)
-                if last:
-                    params = p_i
+                if last and self.head.align_iters > 0:
+                    p_0, vz_h = self.head(smpl_tok, smpl_pos, joint_tok, qpos_2d_new, body_tok, j3d, mem2d, mpos2d,
+                                          wp_feat, cam_r, cam_c, return_vz_h=True)
+                    if is_train:
+                        hist_params.append(p_0)                                      # giu giam sat nhip 0 nuoi joint_tok
+                    r_al, z_al, align_mm0 = self.head.align(p_0[0], p_0[1], p_0[2], vz_h, j3d, self.human_model_layer)
+                    params = (r_al, z_al, p_0[2], p_0[3])
                 else:
-                    hist_params.append(p_i)
+                    p_i = self.head(smpl_tok, smpl_pos, joint_tok, qpos_2d_new, body_tok, j3d, mem2d, mpos2d,
+                                    wp_feat, cam_r, cam_c)
+                    if last:
+                        params = p_i
+                    else:
+                        hist_params.append(p_i)
 
         # GD 4: VPoser + SMPL
         result = self.head.decode(self, params, is_train=is_train, cam_bbox=cam_bbox)
         result['refine_history'] = [self.head.decode(self, p, is_train=is_train, cam_bbox=cam_bbox)
                                     for p in hist_params] if is_train else []
+        if is_train and align_mm0 is not None:
+            with torch.no_grad():
+                ctx_end = j17_layers[-1].float() - j17_layers[-1][:, 0:1].float()
+                j17_end = torch.einsum('jv,bvc->bjc', self.head.j_h36m, result['smpl_mesh_cam'].float())
+                j17_end = j17_end - j17_end[:, 0:1]
+                result['sf_align_mm0'] = align_mm0
+                result['sf_align_mm'] = torch.norm(j17_end - ctx_end, dim=-1).mean(dim=-1) * 1000.0
         result['ctx_3d'] = j17_layers[-1]
         result['privileged_3d'] = j17_layers[-1]
         result['lifted_joints_3d'] = lift.detach()
@@ -776,6 +849,7 @@ class SFNet(nn.Module):
             ccff=bool(cfg.MODEL.get('sf_ccff', False)),                             # [§113]
             ccff_n32_layer=int(cfg.MODEL.get('sf_ccff_n32_layer', 2)),
             ccff_csp_n=int(cfg.MODEL.get('sf_ccff_csp_n', 2)),
+            align_iters=int(cfg.MODEL.get('sf_head_align_iters', 0)),
         )
         self.ccff = bool(cfg.MODEL.get('sf_ccff', False))                           # [§113] V11Net.forward doc co nay
         n_par = sum(p.numel() for p in self.smpl_model.parameters() if p.requires_grad) / 1e6
@@ -784,6 +858,7 @@ class SFNet(nn.Module):
               f'layer_rr {cfg.MODEL.get("sf_layer_rr", False)} | dist_bias {cfg.MODEL.get("sf_dist_bias", False)} | '
               f'no_smpl_fusion {cfg.MODEL.get("sf_no_smpl_fusion", False)} | '
               f'head_g {cfg.MODEL.get("sf_head_g", False)}/{cfg.MODEL.get("sf2_fix_iters", 0)} | '
+              f'align_iters {cfg.MODEL.get("sf_head_align_iters", 0)} | '
               f'ccff {cfg.MODEL.get("sf_ccff", False)}/L{cfg.MODEL.get("sf_ccff_n32_layer", 2)} | bi_attn {cfg.MODEL.get("v11_bi_attn", False)} | '
               f'corrupt_p {cfg.MODEL.get("v11_rr_corrupt_prob", 0.3)} | drop3d ({self.drop3d_sample}, '
               f'{cfg.MODEL.get("v11_drop3d_joint", 0.1)}) | head train {n_par:.2f}M | lifter {cfg.MODEL.imglift_checkpoint}')
