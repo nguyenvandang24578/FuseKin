@@ -475,7 +475,9 @@ def _sf_sign_loss(model_output, gt_pose_input, valid_joint, valid_ps=None, ps_w=
     thr = float(cfg.TRAIN.get('sf_sign_min_dz', 0.03))
     sg = torch.sign(dzg)[:, None]                                                       # (B, 1, 16)
     tgt = (torch.sign(bz) != sg).float()                                                # 1 = can lat
-    bce = F.binary_cross_entropy_with_logits(logit, tgt, reduction='none')              # (B, L, 16)
+    pos_w = float(cfg.TRAIN.get('sf_sign_pos_w', 1.0))
+    pw_t = logit.new_tensor(pos_w) if pos_w != 1.0 else None
+    bce = F.binary_cross_entropy_with_logits(logit, tgt, pos_weight=pw_t, reduction='none')   # (B, L, 16)
 
     def bmask(vj):
         vj = vj.float()
@@ -497,6 +499,209 @@ def _sf_sign_loss(model_output, gt_pose_input, valid_joint, valid_ps=None, ps_w=
         stats['sf_sign_acc_out'] = float(((s_out == sg) & m).float().sum() / n)
         stats['sf_sign_tgt'] = float((tgt * m.float()).sum() / n)
     return loss, stats
+
+
+def _sf_front_loss(trainer, model_output, targets, meta, cam_bbox, is_valid_fit):
+    """[sflean_v2] Giam sat FrontSurfHead tren luoi 16x16 (N16) bang nhan tu sinh online tren GPU tu mesh SMPL:
+      - Xoay mesh GT bang view_rot_torch(-dx, -dy) ve he tia nhin crop, fit weak-perspective (s, t) vao orig_joint_img,
+        chieu 6890 dinh len 16x16, lay min(z) -> d_front_gt va dinh thang min(z) -> p_part_gt (1..14).
+      - Mau mocap (is_3D == 1): o nguoi sach -> V_own* = 1, D_front*, P_part* (1..14); o nen ngoai dilate3 -> 0.
+      - Mau 2D (is_3D == 0): chi phat V_own* = 0, P_part* = 0 o nen xa nguoi (ngoai dilate5) de khong ep vat che that = 1.
+      - Moi mau: o bi dan che khuat (sf_occ_frac16 >= 0.5) -> V_own* = 0, P_part* = 0 (khong phat D_front).
+      - Can bang 50/50 giua tap o duong (nguoi dich) va tap o am (nen + vat che). Tra (loss, stats)."""
+    from models.fusekin_v10 import view_rot_torch
+    from models.fusekin_sf import wp_fit
+    v_logit = model_output['sf_front_vown'].float()                                     # (B, 1, 16, 16)
+    d_pred = model_output['sf_front_depth'].float()                                     # (B, 1, 16, 16)
+    p_logit = model_output['sf_front_part'].float()                                     # (B, 15, 16, 16)
+    B = v_logit.shape[0]
+    dev = v_logit.device
+    net = trainer.model.module if hasattr(trainer.model, 'module') else trainer.model
+
+    with torch.no_grad():
+        occ_frac = model_output.get('sf_occ_frac16', None)
+        if occ_frac is None:
+            occ_frac = v_logit.new_zeros(B, 1, 16, 16)
+        else:
+            occ_frac = occ_frac.to(dev).float()
+        is_occ = (occ_frac >= 0.5).reshape(B, 256)
+        is_edge = ((occ_frac > 0.0) & (occ_frac < 0.5)).reshape(B, 256)
+
+        vert_pid = net.smpl_model.vert_part_id.to(dev)                                  # (6890,) in 1..14
+        gm = targets['smpl_mesh_cam'].to(dev).float()                                   # (B, 6890, 3)
+        cb = cam_bbox.to(dev).float()
+        r_inv = view_rot_torch(-cb[:, 0], -cb[:, 1])
+        gm_crop = torch.einsum('bij,bvj->bvi', r_inv, gm)
+        gj_crop = torch.matmul(trainer.J_regressor[None], gm_crop)                      # (B, 17, 3)
+
+        g2_hm = targets['orig_joint_img'].to(dev).float()[..., :2]
+        g2 = torch.stack([g2_hm[..., 0] / cfg.output_hm_shape[2] * 2.0 - 1.0,
+                          g2_hm[..., 1] / cfg.output_hm_shape[1] * 2.0 - 1.0], dim=-1)
+        v2 = meta['orig_joint_trunc'].to(dev).float().reshape(B, 17)
+        if 'orig_joint_valid' in meta:
+            v2 = v2 * meta['orig_joint_valid'].to(dev).float().reshape(B, 17)
+        fit_ok = (is_valid_fit.to(dev).float().reshape(B) > 0.5) & (v2.sum(dim=1) >= 3.0)
+        if 'smpl_valid' in meta:
+            fit_ok = fit_ok & (meta['smpl_valid'].to(dev).float().reshape(B) > 0.5)
+
+        s, t = wp_fit(gj_crop[..., :2], g2, v2)
+        v_xy = s * gm_crop[..., :2] + t                                                 # (B, 6890, 2)
+        gx = torch.floor((v_xy[..., 0] + 1.0) * 8.0).long()
+        gy = torch.floor((v_xy[..., 1] + 1.0) * 8.0).long()
+        in_g = (gx >= 0) & (gx < 16) & (gy >= 0) & (gy < 16) & fit_ok[:, None]
+        cell = gy.clamp(0, 15) * 16 + gx.clamp(0, 15)
+
+        z_v = gm_crop[..., 2]
+        z_masked = torch.where(in_g, z_v, torch.full_like(z_v, 1e4))
+        d_gt = z_v.new_full((B, 256), 1e4)
+        d_gt.scatter_reduce_(1, cell, z_masked, reduce='amin', include_self=True)
+        has_vert = (d_gt < 5e3)
+        d_gt = torch.where(has_vert, d_gt, torch.zeros_like(d_gt))
+
+        z_quant = ((z_v.clamp(-5.0, 5.0) + 5.0) * 1e6).long()
+        pid_exp = vert_pid[None].expand(B, -1)
+        big_key = int(1 << 60)
+        v_key = torch.where(in_g, z_quant * 32 + pid_exp, torch.full_like(z_quant, big_key))
+        best_key = torch.full((B, 256), big_key, dtype=torch.long, device=dev)
+        best_key.scatter_reduce_(1, cell, v_key, reduce='amin', include_self=True)
+        p_gt = torch.where(has_vert, best_key % 32, torch.zeros_like(best_key))
+
+        hv_map = has_vert.float().reshape(B, 1, 16, 16)
+        hv_dil3 = (F.max_pool2d(hv_map, kernel_size=3, stride=1, padding=1).reshape(B, 256) > 0.5)
+        hv_dil5 = (F.max_pool2d(hv_map, kernel_size=5, stride=1, padding=2).reshape(B, 256) > 0.5)
+        if 'is_3D' in meta:
+            is3d = (meta['is_3D'].to(dev).float().reshape(B) > 0.5)
+        else:
+            is3d = torch.ones(B, dtype=torch.bool, device=dev)
+
+        fg_3d = is3d[:, None] & fit_ok[:, None] & has_vert & (~is_occ) & (~is_edge)
+        bg_3d = is3d[:, None] & fit_ok[:, None] & (~hv_dil3) & (~is_occ) & (~is_edge)
+        bg_2d = (~is3d[:, None]) & fit_ok[:, None] & (~hv_dil5) & (~is_occ) & (~is_edge)
+        occ_all = fit_ok[:, None] & is_occ
+        neg_all = (bg_3d | bg_2d | occ_all) & (~fg_3d)
+
+        m_pos = fg_3d.float()
+        m_neg = neg_all.float()
+        n_pos = m_pos.sum().clamp_min(1.0)
+        n_neg = m_neg.sum().clamp_min(1.0)
+        v_tgt = m_pos
+        p_tgt = torch.where(fg_3d, p_gt, torch.zeros_like(p_gt))
+
+    v_flat = v_logit.reshape(B, 256)
+    d_flat = d_pred.reshape(B, 256)
+    bce_v = F.binary_cross_entropy_with_logits(v_flat, v_tgt, reduction='none')
+    loss_v = 0.5 * (bce_v * m_pos).sum() / n_pos + 0.5 * (bce_v * m_neg).sum() / n_neg
+    l_d = F.smooth_l1_loss(d_flat, d_gt, reduction='none', beta=0.05) * 5.0
+    loss_d = (l_d * m_pos).sum() / n_pos
+    ce_p = F.cross_entropy(p_logit, p_tgt.reshape(B, 16, 16), reduction='none').reshape(B, 256)
+    loss_p = 0.5 * (ce_p * m_pos).sum() / n_pos + 0.5 * (ce_p * m_neg).sum() / n_neg
+    loss = loss_v + loss_d + 0.5 * loss_p
+
+    with torch.no_grad():
+        vp = (v_flat > 0.0).float()
+        acc_v = 0.5 * ((vp == 1.0).float() * m_pos).sum() / n_pos + 0.5 * ((vp == 0.0).float() * m_neg).sum() / n_neg
+        d_mm = ((d_flat - d_gt).abs() * m_pos).sum() / n_pos * 1000.0
+        pp = p_logit.argmax(dim=1).reshape(B, 256)
+        acc_p = ((pp == p_gt).float() * m_pos).sum() / n_pos
+    stats = {
+        'sf_front': float(loss.detach().item()),
+        'sf_vown_acc': float(acc_v.item()),
+        'sf_dfront_mm': float(d_mm.item()),
+        'sf_part_acc': float(acc_p.item()),
+    }
+    return loss, stats
+
+
+def _sf_bone_nce_loss(model_output, gt_pose_input, valid_joint):
+    """[sflean_v2] SupCon / Multi-Positive InfoNCE tren dac trung anh doc than xuong (sf_bone_nce, (B, 16, 128)):
+      - Moi xuong k co |dz_GT| > sf_sign_min_dz tren mau mocap sach (khong bi mieng dan che):
+        + Positive: mau khac trong batch co CUNG xuong k va CUNG dau sign(dz_GT).
+        + Negative: mau trong batch co CUNG xuong k nhung NGUOC dau sign(dz_GT) + mau co xuong k bi dan che
+                    + pool dac trung o bi dan che tren N16 (sf_nce_grid16).
+      - Chi chay luc train (0 tham so / 0 FLOPs luc test). Tra (loss, stats)."""
+    from models.img_lifter import H36M_BONES
+    z_bone = F.normalize(model_output['sf_bone_nce'].float(), dim=-1)                   # (B, 16, 128)
+    b_xy = model_output['sf_bone_xy'].float()                                           # (B, 16, 2)
+    dev = z_bone.device
+    occ_frac = model_output.get('sf_occ_frac16', None)
+    z_occ_pool = None
+    if occ_frac is not None:
+        occ_f = occ_frac.to(dev).float()
+        with torch.no_grad():
+            occ_at_b = F.grid_sample(occ_f, b_xy[:, :, None, :], mode='bilinear',
+                                     align_corners=False).squeeze(-1).squeeze(1)        # (B, 16)
+            occ_cells = (occ_f.reshape(-1) >= 0.5)
+        if bool(occ_cells.any()) and ('sf_nce_grid16' in model_output):
+            zg = model_output['sf_nce_grid16'].float().reshape(-1, z_bone.shape[-1])[occ_cells]
+            if zg.shape[0] > 64:
+                zg = zg[torch.randperm(zg.shape[0], device=dev)[:64]]
+            z_occ_pool = F.normalize(zg, dim=-1)
+    else:
+        occ_at_b = z_bone.new_zeros(z_bone.shape[:2])
+
+    pi = [p for p, _ in H36M_BONES]
+    ci = [c for _, c in H36M_BONES]
+    gt = gt_pose_input.float()
+    dzg = gt[:, ci, 2] - gt[:, pi, 2]                                                   # (B, 16)
+    thr = float(cfg.TRAIN.get('sf_sign_min_dz', 0.03))
+    tau = float(cfg.TRAIN.get('sf_nce_tau', 0.10))
+    vj = valid_joint.float()
+    clean_m = (vj[:, pi] * vj[:, ci] > 0.5) & (dzg.abs() > thr) & (occ_at_b < 0.25)
+    occ_m = (occ_at_b >= 0.5)
+
+    loss_list, gap_list = [], []
+    for k in range(len(H36M_BONES)):
+        idx_c = torch.nonzero(clean_m[:, k], as_tuple=False).flatten()
+        if idx_c.numel() < 2:
+            continue
+        zc = z_bone[idx_c, k]                                                           # (Nc, 128)
+        sc = (dzg[idx_c, k] > 0)                                                        # (Nc,)
+        nc = zc.shape[0]
+        extras = []
+        idx_o = torch.nonzero(occ_m[:, k], as_tuple=False).flatten()
+        if idx_o.numel() > 0:
+            extras.append(z_bone[idx_o, k])
+        if z_occ_pool is not None:
+            extras.append(z_occ_pool)
+        z_all = torch.cat([zc] + extras, dim=0) if extras else zc                       # (Na, 128)
+        na = z_all.shape[0]
+        m_ext = na - nc
+
+        cos_mat = zc @ z_all.T                                                          # (Nc, Na)
+        logits = cos_mat / tau
+        diag = torch.eye(nc, dtype=torch.bool, device=dev)
+        same_s = (sc[:, None] == sc[None, :]) & (~diag)
+        opp_s = (sc[:, None] != sc[None, :])
+        if m_ext > 0:
+            ext_false = torch.zeros(nc, m_ext, dtype=torch.bool, device=dev)
+            ext_true = torch.ones(nc, m_ext, dtype=torch.bool, device=dev)
+            mask_pos = torch.cat([same_s, ext_false], dim=1)
+            mask_neg = torch.cat([opp_s, ext_true], dim=1)
+        else:
+            mask_pos = same_s
+            mask_neg = opp_s
+
+        val_a = mask_pos.any(dim=1) & mask_neg.any(dim=1)
+        if not bool(val_a.any()):
+            continue
+        lg = logits[val_a]
+        mp = mask_pos[val_a]
+        mn = mask_neg[val_a]
+        md = mp | mn
+        log_den = torch.logsumexp(lg.masked_fill(~md, -1e9), dim=1, keepdim=True)
+        lk = -((lg - log_den) * mp.float()).sum(dim=1) / mp.float().sum(dim=1).clamp_min(1.0)
+        loss_list.append(lk.mean())
+        with torch.no_grad():
+            cm_v = cos_mat[val_a]
+            gap_list.append(float((cm_v[mp].mean() - cm_v[mn].mean()).item()))
+
+    if not loss_list:
+        loss = z_bone.sum() * 0.0
+        gap = 0.0
+    else:
+        loss = torch.stack(loss_list).mean()
+        gap = float(sum(gap_list) / len(gap_list))
+    return loss, {'sf_nce': float(loss.detach().item()), 'sf_nce_gap': gap}
 
 
 def _v9_gate_loss(model_output, gt_pose_input, valid_joint):
@@ -1301,6 +1506,17 @@ class Student_Trainer:
             if 'sf_align_mm' in model_output:
                 sf_stats['sf_align_mm0'] = float(model_output['sf_align_mm0'].float().mean().item())
                 sf_stats['sf_align_mm'] = float(model_output['sf_align_mm'].float().mean().item())
+            # [sflean_v2] Loss phu be mat lop truoc tren N16 + InfoNCE dau do sau xuong & vat che
+            front_w = float(cfg.TRAIN.get('sf_front_w', 0.0))
+            if front_w > 0.0 and 'sf_front_vown' in model_output:
+                fr_loss, fr_stats = _sf_front_loss(self, model_output, targets, meta, cam_bbox, is_valid_fit)
+                loss = loss + front_w * fr_loss
+                sf_stats.update(fr_stats)
+            nce_w = float(cfg.TRAIN.get('sf_nce_w', 0.0))
+            if nce_w > 0.0 and 'sf_bone_nce' in model_output:
+                nce_loss, nce_stats = _sf_bone_nce_loss(model_output, gt_pose_input, valid_joint)
+                loss = loss + nce_w * nce_loss
+                sf_stats.update(nce_stats)
             # [V11.2] Loss tu nhat quan khung xuong - mesh (J_h36m @ Mesh vs ctx_3d.detach()) & dieu hoa phan du 6D
             v11_stats = {}
             cons_w = float(cfg.MODEL.get('v11_consist_w', 0.0))
@@ -1454,7 +1670,10 @@ class Student_Trainer:
               + (f' | sf_sign: {avg["sf_sign"]:.4f} (acc {avg["sf_sign_acc_in"]:.3f}->{avg["sf_sign_acc_out"]:.3f}, '
                  f'tgt {avg["sf_sign_tgt"]:.3f})' if 'sf_sign' in avg else '')
               + (f' | align(mesh-ctx): {avg["sf_align_mm0"]:.1f}->{avg["sf_align_mm"]:.1f} mm'
-                 if 'sf_align_mm' in avg else ''))
+                 if 'sf_align_mm' in avg else '')
+              + (f' | front: {avg["sf_front"]:.3f} (v {avg["sf_vown_acc"]:.3f}, d {avg["sf_dfront_mm"]:.1f}mm, '
+                 f'p {avg["sf_part_acc"]:.3f})' if 'sf_front' in avg else '')
+              + (f' | nce: {avg["sf_nce"]:.3f} (gap {avg["sf_nce_gap"]:+.3f})' if 'sf_nce' in avg else ''))
         if 'v9_j29_all' in avg or 'v9_gate_bce' in avg or 'v9_vis' in avg:      # H1a / H2 / H2b (2026-11-17)
             print('  H1/H2:'
                   + (f' J29 29 diem: loss {avg["v9_j29_all"]:.4f}, loi lop cuoi {avg["v9_j29_all_mm"]:.1f} mm, '

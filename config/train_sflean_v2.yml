@@ -1,0 +1,130 @@
+# =====================================================================
+# train_sflean_v2.yml (2026-12-18, nguoi dung duyet, §126, nhanh git kinsign-rvq)
+#   = train_sflean_align2.yml (§125: SF-lean + 2-step VPoser Alignment) + 3 manh giai neo lifter & doc be mat xuong:
+#     [Manh 1] MODEL.sf_front_aux: True + TRAIN.sf_occ_paste_prob: 0.35 + TRAIN.sf_front_w: 0.4
+#              -> Dan che khuat online trong batch (chi vao backbone Student, lifter van nhan anh sach) + FrontSurfHead
+#                 tren N16 (16x16) du doan V_own (thuoc nguoi dich), D_front (do sau mat truoc theo tia crop), P_part
+#                 (15 lop bo phan giai phau SMPL), nhan tu sinh online tren GPU tu mesh GT (0 file ngoai).
+#     [Manh 2] MODEL.sf_deform_bone: True + TRAIN.sf_sign_pos_w: 4.0 + MODEL.sf_lift_noise_all: True
+#              -> DeformBoneReader doc 3 diem linh hoat doc moi xuong tren N16/N32, loc vat che bang cong V_own, bom
+#                 bang chung do sau mat truoc (z_bone - D_front, do doc D_front, P_part_match, foreshortening) thang vao
+#                 bone_head + la ban lat dau bao toan do dai xuong 3D; mo rong nhieu do sau lifter sang ca 4 bo train.
+#     [Manh 3] MODEL.sf_nce_proj: True + TRAIN.sf_nce_w: 0.15
+#              -> SupCon / Multi-Positive InfoNCE tren dac trung anh doc than xuong: keo cung xuong + cung sign(dz_GT),
+#                 day cung xuong + nguoc sign(dz_GT) va dac trung tai o bi dan vat che (0 tham so / 0 FLOPs luc test).
+# Chay:
+#   python main/train.py --cfg ./config/train_sflean_v2.yml --exp_name sflean_v2 --gpu 0
+#   python -u main/test_student_3dpw_sets.py --cfg ./config/train_sflean_v2.yml --ckpt experiment/sflean_v2/checkpoint/last.pth.tar --sets 3dpw,3dpw-oc,3dpw-pc,3dpw-crowd --ocpc_mode all --gpu 0
+# =====================================================================
+
+update_bbox: True
+DATASET:
+  train_list: ['Human36M', 'MuCo', 'MSCOCO', 'CrowdPose']   # Student giu 4 bo (0% overlap voi 4 tap test)
+  test_list: ['3dpw']          # moi epoch danh gia 3dpw; 4 tap test o last.pth.tar
+  pw3d_ocpc_test_only: False
+  workers: 8
+  pw3d_2d_source: 'openpose'   # test: OpenPose (3DPW / OC / PC), Higher-HRNet (Crowd); train: GT + PoseFix
+  halpe26_conf_thr: 0.3
+  lift_soft_conf: False
+  h36m_2d_source: 'gt_posefix'
+  muco_2d_source: 'gt_posefix'
+  coco_2d_source: 'gt_posefix'
+  crowdpose_2d_source: 'gt_posefix'
+  jotr_strict: True
+  fix_crowdpose_flip: True     # sua bug crowdpose_flip_pairs trao Hong <-> Co tay khi do_flip=True
+  posefix_scale: 1.0
+  posefix_fast: True
+  fusekin_unified: True
+
+MODEL:
+  name: 'student'              # dung Student_Trainer (khong KD); model that su = SFNet qua sf_e2e
+  sf_e2e: True                 # FuseKin Skeleton-First
+  sf_gcn_rounds: 2
+  sf_ccff: True                # [§113] tron da muc kieu CCFF (N8 / N16 / N32)
+  sf_ccff_n32_layer: 2         # [§113] tang L2 doc N32 (32x32)
+  sf_ccff_csp_n: 2
+  sf_head_align_iters: 2       # [§125] van bu 2 nhip (root_6d, vposer_z) trong he chuan than R_cur^T
+  sf_front_aux: True           # [§126 Manh 1] FrontSurfHead tren N16: V_own + D_front + P_part (15 lop)
+  sf_deform_bone: True         # [§126 Manh 2] DeformBoneReader (3 diem + V_own gate + bone_evid) + Compass Flip
+  sf_nce_proj: True            # [§126 Manh 3] projector 128 chieu cho Bone Depth-Sign & Occlusion InfoNCE (chi train)
+  sf_lift_noise_h36m: True     # giu co sinh lnoise_flag phan biet H36M vs 3 bo con lai
+  sf_lift_noise_all: True      # [§126] mo rong nhieu do sau lifter sang ca 4 bo + nghieng sau lien tuc giu do dai xuong
+  sf_lift_noise_prob: 0.7
+  sf_lift_noise_other_prob: 0.45
+  sf_lift_noise_bone_p: 0.25
+  sf_lift_noise_tilt_std: 0.20
+  sf_lift_noise_rot_deg: 15.0
+  v11_e2e: True                # giu: cac key v11_* van duoc SFNet doc; sf_e2e duoc uu tien
+  v11_dim: 256
+  v11_enc_layers: 3
+  v11_dec_layers: 4
+  v11_joint_drop: 0.1
+  v11_drop3d_sample: 0.2
+  v11_drop3d_joint: 0.1
+  v11_rr_corrupt_prob: 0.3
+  v11_bi_attn: True            # Cross-Attention 2 chieu Anh <-> Khop
+  v10_vposer_ckpt: 'data_final/base_data/human_model_files/smpl/VPOSER_CKPT'
+  v10_j17_all_w: 1.0           # giam sat j3d_init + J^(0..2) (lop cuoi J^(3) do v5_ctx_loss_w giam sat)
+  v10_cam_bbox: True           # CLIFF: cam_bbox -> token khop + root_pose_head + cam_head
+  v10_proj_grad: True          # loss chieu 2D co grad vao pose + bu view_rot(-dx, -dy)
+  v10_rr_loss_w: 0.2
+  v10_rr_tau3d: 0.08
+  v10_rr_tau2d: 0.08
+  imglift_checkpoint: 'experiment/img_lifter_v2_no3dpw_256k_fixflip/checkpoint/best.pth.tar'   # lifter khong 3DPW, giong §74
+  imglift_K: 5
+  imglift_S: 2
+  v9_reproj_w: 1.0             # trong so giam sat vi tri lay mau 2D qua cac lop
+  resnet_type: 50
+  hpe_dim: 256
+  backbone_pretrained: 'simplebaseline'
+  pose2d_checkpoint: 'experiment/pretrained/pose_resnet_50_256x192.pth.tar'
+  student_use_kd: False
+  init_student_from_teacher: False
+  v7_anchor: False
+  v7_no_pose_param_loss: False # BAT loss tham so pose SMPL (day VPoser + root 6D nhu JOTR)
+  v7_no_privileged: True       # privileged_3d = ctx_3d -> tat de khong tinh 2 lan
+  v5_ctx_loss_w: 1.0           # loss khop 3D cuoi J^(3)
+  v3_bb_finetune: True         # backbone train end-to-end
+  v3_bb_lr_scale: 1.0          # lr_backbone = lr = 1e-4
+  v3_bb_heatmap: True
+  v3_heatmap_sigma: 2.0
+  v3_refine_gamma: 0.85        # trong so giam sat cac lop decoder truoc (refine_history + j17_layers)
+  v3_pose2d_noise_prob: 0.0
+
+TRAIN:
+  print_freq: 20
+  batch_size: 64               # 1 GPU
+  shuffle: True
+  mix_mode: 'ratio'
+  dataset_ratio: [0.25, 0.25, 0.25, 0.25]   # Human36M, MuCo, MSCOCO, CrowdPose
+  samples_per_epoch: 128000    # 2000 iter / epoch
+  begin_epoch: 1
+  end_epoch: 20
+  scheduler: 'step'
+  lr: 0.0001
+  lr_step: [8, 12, 15, 18]
+  lr_factor: 0.5
+  warmup_epochs: 0
+  min_lr: 0.000001
+  optimizer: 'adamw'
+  weight_decay: 0.0001
+  sup3d_mocap_only: True       # loss 3D chi tren Human36M / MuCo
+  sup3d_pseudo_skel_w: 0.3     # [§103] + loss 3D khung xuong (ctx + cac tang) tren MSCOCO / CrowdPose, nhan gia NeuralAnnot
+  sf_sign_w: 0.5               # [SF-lean §123] BCE dau do sau tung xuong moi tang (mocap + 0.3 x mau 3D gia)
+  sf_sign_min_dz: 0.03         # [SF-lean] chi tinh xuong |dz GT| > 3 cm
+  sf_sign_pos_w: 4.0           # [§126] pos_weight cho nhan 1 (can lat dau) bu mat can bang tgt ~ 9-16%
+  sf_occ_paste_prob: 0.35      # [§126] dan mieng anh nguoi khac trong batch che khuat anh vao backbone Student
+  sf_front_w: 0.4              # [§126] trong so _sf_front_loss (V_own BCE + D_front SmoothL1 + 0.5 * P_part CE)
+  sf_nce_w: 0.15               # [§126] trong so _sf_bone_nce_loss (SupCon theo sign(dz_GT) & vat che)
+  sf_nce_tau: 0.10
+  sup2d_hand_label: True       # MSCOCO / CrowdPose: chieu 2D SMPL-30 vs nhan tay
+  sup2d_aux_hand: True         # v9_reproj + JRE-r2D tren COCO / CrowdPose cung dung nhan tay H36M-17
+  sup_norm_valid: True         # chuan hoa theo so khop hop le (body_joint_proj) & so mau is_3D==1 (ctx/j17)
+  wandb: True
+
+TEST:
+  batch_size: 64
+  shuffle: False
+  select_dataset: '3dpw'
+  save_best_per_set: False
+  final_test_list: []

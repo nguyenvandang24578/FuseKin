@@ -36,6 +36,44 @@ from models.img_lifter import H36M_BONES
 # 6 cap doi xung trai <-> phai H36M-17: hong, goi, co chan, vai, khuyu, co tay
 SYM_PAIRS = ((1, 4), (2, 5), (3, 6), (11, 14), (12, 15), (13, 16))
 
+# [sflean_v2] Phan lop be mat lop ngoai cung tren N16: 0 = nen / vat che ngoai, 1..14 = 14 bo phan giai phau SMPL
+N_SURF_PARTS = 15
+# 24 khop SMPL (Pelvis, L_Hip, R_Hip, Torso, L_Knee, R_Knee, Spine, L_Ankle, R_Ankle, Chest, L_Toe, R_Toe, Neck,
+#   L_Thorax, R_Thorax, Head, L_Shoulder, R_Shoulder, L_Elbow, R_Elbow, L_Wrist, R_Wrist, L_Hand, R_Hand) -> 1..14:
+#   1:Than, 2:Co-Dau, 3:Dui-P, 4:Cang-chan-P, 5:Ban-chan-P, 6:Dui-T, 7:Cang-chan-T, 8:Ban-chan-T,
+#   9:Bap-tay-T, 10:Cang-tay-T, 11:Ban-tay-T, 12:Bap-tay-P, 13:Cang-tay-P, 14:Ban-tay-P
+SMPL24_TO_PART14 = (
+    1, 6, 3, 1, 7, 4, 1, 8, 5, 1,
+    8, 5, 2, 1, 1, 2, 9, 12, 10, 13,
+    11, 14, 11, 14,
+)
+# Moi xuong trong 16 H36M_BONES khop voi cac lop bo phan giai phau cua no tren ban do P_part
+H36M_BONE_PARTS = (
+    (1, 3), (3,), (4, 5), (1, 6), (6,), (7, 8), (1,), (1,), (2,), (2,),
+    (1, 9), (9,), (10, 11), (1, 12), (12,), (13, 14),
+)
+
+
+def build_smpl_vert_part_id(smpl_layer):
+    """Cong trong so LBS (6890, 24) cua SMPL_Layer theo 14 bo phan -> id bo phan (6890,) trong 1..14."""
+    w = getattr(smpl_layer, 'th_weights', None)
+    if w is None:
+        w = getattr(smpl_layer, 'lbs_weights')
+    w = w.detach().float().cpu()
+    part_w = torch.zeros(w.shape[0], 14, dtype=torch.float32)
+    for j, pid in enumerate(SMPL24_TO_PART14):
+        part_w[:, pid - 1] += w[:, j]
+    return part_w.argmax(dim=-1).long() + 1
+
+
+def build_bone_part_mask():
+    """Ma tran nhi phan (16, 15): hang xuong k bat 1.0 o cac lop bo phan thuoc xuong k."""
+    m = torch.zeros(len(H36M_BONES), N_SURF_PARTS, dtype=torch.float32)
+    for k, pids in enumerate(H36M_BONE_PARTS):
+        for pid in pids:
+            m[k, pid] = 1.0
+    return m
+
 
 def sym_partner():
     """Chi so khop doi xung (17,) va mask (17, 1): khop khong co cap (truc than) -> mask 0."""
@@ -361,21 +399,119 @@ class CleanHyperGCNLayer(AdaptiveHyperGCNLayer):
         return jt, body_tok
 
 
+class FrontSurfHead(nn.Module):
+    """[sf_front_aux] Du doan be mat lop ngoai cung tren luoi N16 (B, D, 16, 16):
+    v_own_logit (B, 1, 16, 16) thuoc nguoi dich, d_front (B, 1, 16, 16) met theo tia crop, p_part (B, 15, 16, 16)."""
+
+    def __init__(self, dim, n_parts=N_SURF_PARTS):
+        super().__init__()
+        mid = dim // 2
+        self.net = nn.Sequential(
+            nn.Conv2d(dim, mid, 3, padding=1, bias=False),
+            nn.GroupNorm(8, mid),
+            nn.SiLU(inplace=True),
+            nn.Conv2d(mid, mid, 3, padding=1, bias=False),
+            nn.GroupNorm(8, mid),
+            nn.SiLU(inplace=True),
+            nn.Conv2d(mid, 2 + int(n_parts), 1),
+        )
+        nn.init.normal_(self.net[-1].weight, std=1e-2)
+        nn.init.zeros_(self.net[-1].bias)
+
+    def forward(self, f16_feat):
+        o = self.net(f16_feat.float())
+        return o[:, 0:1], o[:, 1:2], o[:, 2:]
+
+
+class DeformBoneReader(nn.Module):
+    """[sf_deform_bone] Doc anh tai 3 diem linh hoat (t = 0.25, 0.50, 0.75 + dxy) doc moi xuong tren N16 / N32,
+    loc vat che bang cong V_own va trich bang chung do sau mat truoc bone_evid (B, 16, 6) cho bone_head."""
+
+    def __init__(self, dim):
+        super().__init__()
+        self.register_buffer('bone_p', torch.tensor([p for p, _ in H36M_BONES], dtype=torch.long), persistent=False)
+        self.register_buffer('bone_c', torch.tensor([c for _, c in H36M_BONES], dtype=torch.long), persistent=False)
+        self.register_buffer('t_anc', torch.tensor([0.25, 0.50, 0.75], dtype=torch.float32).reshape(1, 1, 3, 1),
+                             persistent=False)
+        self.register_buffer('bone_part_mask', build_bone_part_mask(), persistent=False)
+        self.off_norm = nn.LayerNorm(2 * dim)
+        self.off_head = nn.Linear(2 * dim, 9)                                        # 3 diem x 2 dxy + 3 logit trong so
+        nn.init.zeros_(self.off_head.weight)
+        nn.init.zeros_(self.off_head.bias)
+
+    def forward(self, feat_map, pos_mlp, joint_tok, j3d, xy, s_wp, d_ray, front_cat=None):
+        B, D, _, _ = feat_map.shape
+        nb = len(H36M_BONES)
+        xy_p, xy_c = xy[:, self.bone_p].float(), xy[:, self.bone_c].float()          # (B, 16, 2)
+        base_xy = xy_p[:, :, None, :] + self.t_anc * (xy_c - xy_p)[:, :, None, :]    # (B, 16, 3, 2)
+        hb = self.off_norm(torch.cat([joint_tok[:, self.bone_c], joint_tok[:, self.bone_p]], dim=-1))
+        raw = self.off_head(hb.float())                                              # (B, 16, 9)
+        dxy = 0.10 * torch.tanh(raw[..., :6].reshape(B, nb, 3, 2))
+        w_log = raw[..., 6:]                                                         # (B, 16, 3)
+        pts_xy = (base_xy + dxy).clamp(-1.0 + 1e-4, 1.0 - 1e-4)                      # (B, 16, 3, 2)
+        grid = pts_xy.reshape(B, nb * 3, 1, 2)
+        f_pts = F.grid_sample(feat_map.float(), grid, mode='bilinear', align_corners=False)
+        f_pts = f_pts.squeeze(-1).transpose(1, 2).reshape(B, nb, 3, D)               # (B, 16, 3, D)
+
+        j_det = j3d.detach().float()
+        z_j = (j_det * d_ray[:, None, :]).sum(dim=-1)                                # (B, 17) do sau theo tia crop
+        z_p, z_c = z_j[:, self.bone_p], z_j[:, self.bone_c]
+        z_pts = z_p[:, :, None] + self.t_anc[..., 0] * (z_c - z_p)[:, :, None]       # (B, 16, 3)
+
+        if front_cat is not None:
+            fd = F.grid_sample(front_cat, grid, mode='bilinear', align_corners=False)
+            fd = fd.squeeze(-1).transpose(1, 2).reshape(B, nb, 3, 2 + N_SURF_PARTS)
+            v_pts = fd[..., 0].clamp(0.0, 1.0)
+            d_pts = fd[..., 1]
+            p_pts = fd[..., 2:]
+            pm_pts = (p_pts * self.bone_part_mask[None, :, None, :]).sum(dim=-1).clamp(0.0, 1.0)
+        else:
+            v_pts = pts_xy.new_ones(B, nb, 3)
+            d_pts = z_pts
+            pm_pts = v_pts
+
+        w_pts = torch.softmax(w_log + torch.log(v_pts.clamp_min(0.05)), dim=-1)      # (B, 16, 3)
+        bone_raw = (w_pts[..., None] * f_pts).sum(dim=2)                             # (B, 16, D) chua nhan cong V_own
+        bone_vis = (w_pts[..., None] * v_pts[..., None] * f_pts).sum(dim=2).to(feat_map.dtype)
+        bone_xy = (w_pts[..., None] * pts_xy).sum(dim=2)                             # (B, 16, 2) in [-1, 1]
+        bone_pos = pos_mlp(bone_xy.to(feat_map.dtype))                               # (B, 16, D)
+
+        dz_front = ((z_pts - d_pts) * w_pts).sum(dim=-1).clamp(-1.0, 1.0)
+        slope_front = (d_pts[:, :, 2] - d_pts[:, :, 0]).clamp(-1.0, 1.0)
+        dz_cur = (z_pts[:, :, 2] - z_pts[:, :, 0]).clamp(-1.0, 1.0)
+        v_bone = (v_pts * w_pts).sum(dim=-1)
+        pm_bone = (pm_pts * w_pts).sum(dim=-1)
+        b3_len = torch.sqrt(((j_det[:, self.bone_c] - j_det[:, self.bone_p]) ** 2).sum(dim=-1) + 1e-6)
+        b2_len = torch.sqrt(((xy_c - xy_p) ** 2).sum(dim=-1) + 1e-6)
+        foreshort = (b2_len / (b3_len * s_wp + 1e-4)).clamp(0.0, 2.0)
+        bone_evid = torch.stack([dz_front, slope_front, dz_cur, v_bone, pm_bone, foreshort], dim=-1)
+        return bone_vis, bone_pos, bone_evid, bone_raw, bone_xy
+
+
 class SFRefineStep(nn.Module):
     """[SF-lean §123] (HyperGCN neu use_hgcn) -> cap nhat khung xuong THEO XUONG thay delta tung khop:
     moi xuong (cha -> con) doan p_lat = sigmoid(logit) va delta (3); dz_moi = dz * (1 - 2 p_lat) roi + delta;
     dung lai 17 khop theo cay tu Pelvis. Ly do: §118b-§119b loi chinh cua lifter la DAU do sau tung xuong,
-    cong delta tung khop (khoi tao ~0) khong co 'nut' lat dau. logit duoc giam sat BCE (base.py _sf_sign_loss)."""
+    cong delta tung khop (khoi tao ~0) khong co 'nut' lat dau. logit duoc giam sat BCE (base.py _sf_sign_loss).
+    [sf_deform_bone] bone_head nhan them dac trung anh doc xuong (bone_vis) + bang chung mat truoc (bone_evid)
+    va lat dau theo la ban bao toan do dai xuong 3D (khong co ngan xuong khi p_lat ~ 0.5)."""
 
-    def __init__(self, dim, use_hgcn=True):
+    def __init__(self, dim, use_hgcn=True, deform_bone=False):
         super().__init__()
         self.use_hgcn = bool(use_hgcn)
+        self.deform_bone = bool(deform_bone)
         if self.use_hgcn:
             self.hyper_gcn = CleanHyperGCNLayer(dim)
         self.register_buffer('bone_p', torch.tensor([p for p, _ in H36M_BONES], dtype=torch.long), persistent=False)
         self.register_buffer('bone_c', torch.tensor([c for _, c in H36M_BONES], dtype=torch.long), persistent=False)
         self.bone_norm = nn.LayerNorm(2 * dim)
-        self.bone_head = nn.Sequential(nn.Linear(2 * dim + 3, dim // 2), nn.GELU(), nn.Linear(dim // 2, 4))
+        if self.deform_bone:
+            self.vis_norm = nn.LayerNorm(dim)
+            self.bone_head = nn.Sequential(
+                nn.Linear(3 * dim + 3 + 6, dim), nn.LayerNorm(dim), nn.GELU(), nn.Linear(dim, 4),
+            )
+        else:
+            self.bone_head = nn.Sequential(nn.Linear(2 * dim + 3, dim // 2), nn.GELU(), nn.Linear(dim // 2, 4))
         nn.init.normal_(self.bone_head[-1].weight, std=1e-3)
         nn.init.zeros_(self.bone_head[-1].bias)
         with torch.no_grad():
@@ -384,16 +520,28 @@ class SFRefineStep(nn.Module):
         nn.init.zeros_(self.geom_feedback[-1].weight)
         nn.init.zeros_(self.geom_feedback[-1].bias)
 
-    def forward(self, joint_tok, j3d, body_tok=None):
+    def forward(self, joint_tok, j3d, body_tok=None, bone_vis=None, bone_evid=None):
         if self.use_hgcn:
             joint_tok, body_tok = self.hyper_gcn(joint_tok)
         j3d = j3d.float()
         b = j3d[:, self.bone_c] - j3d[:, self.bone_p]                                # (B, 16, 3)
         tok = torch.cat([joint_tok[:, self.bone_c], joint_tok[:, self.bone_p]], dim=-1)
-        o = self.bone_head(torch.cat([self.bone_norm(tok).float(), b.detach()], dim=-1))   # (B, 16, 4)
-        logit = o[..., 0]
-        p_flip = torch.sigmoid(logit)
-        b_new = torch.stack([b[..., 0], b[..., 1], b[..., 2] * (1.0 - 2.0 * p_flip)], dim=-1) + o[..., 1:]
+        if self.deform_bone:
+            assert bone_vis is not None and bone_evid is not None
+            hin = torch.cat([self.bone_norm(tok).float(), self.vis_norm(bone_vis).float(),
+                             b.detach(), bone_evid.float()], dim=-1)
+            o = self.bone_head(hin)                                                  # (B, 16, 4)
+            logit = o[..., 0]
+            s_z = 1.0 - 2.0 * torch.sigmoid(logit)
+            lb = torch.sqrt((b ** 2).sum(dim=-1, keepdim=True) + 1e-6)
+            b_ref = torch.stack([b[..., 0], b[..., 1], b[..., 2] * s_z], dim=-1)
+            b_compass = b_ref * (lb / torch.sqrt((b_ref ** 2).sum(dim=-1, keepdim=True) + 1e-6))
+            b_new = b_compass + o[..., 1:]
+        else:
+            o = self.bone_head(torch.cat([self.bone_norm(tok).float(), b.detach()], dim=-1))   # (B, 16, 4)
+            logit = o[..., 0]
+            p_flip = torch.sigmoid(logit)
+            b_new = torch.stack([b[..., 0], b[..., 1], b[..., 2] * (1.0 - 2.0 * p_flip)], dim=-1) + o[..., 1:]
         J = [j3d.new_zeros(j3d.shape[0], 3)] + [None] * (N_JOINT - 1)
         for k, (p, c) in enumerate(H36M_BONES):                                      # cha luon duoc dung truoc con
             J[c] = J[p] + b_new[:, k]
@@ -611,7 +759,8 @@ class SFHead(nn.Module):
                  use_cam_bbox=True, proj_grad=True, use_bi_attn=True,
                  drop3d_sample=0.2, drop3d_joint=0.1, rr_corrupt_prob=0.3, n_gcn=2,
                  gcn_mode='plain', layer_rr=False, dist_bias=False, smpl_in_fusion=True, head_g=False, n_fix=0,
-                 ccff=False, ccff_n32_layer=2, ccff_csp_n=2, align_iters=0):
+                 ccff=False, ccff_n32_layer=2, ccff_csp_n=2, align_iters=0,
+                 front_aux=False, deform_bone=False, nce_proj=False):
         super().__init__()
         self.dim = int(dim)
         self.head_g = bool(head_g)
@@ -619,6 +768,9 @@ class SFHead(nn.Module):
         self.n_dec = int(n_dec)
         self.use_cam_bbox = bool(use_cam_bbox)
         self.proj_grad = bool(proj_grad)
+        self.front_aux = bool(front_aux)
+        self.deform_bone = bool(deform_bone)
+        self.nce_proj = bool(nce_proj)
 
         self.img_proj = nn.Conv2d(img_ch, dim, 1)
         self.img_enc = nn.ModuleList([EncLayer(dim) for _ in range(int(n_enc))])
@@ -629,6 +781,12 @@ class SFHead(nn.Module):
         if self.ccff:                                                               # [§113 sf_ccff]
             self.ccff_mod = CCFF(dim, c32=512, n=ccff_csp_n)
             self.f32_sampler = F16Sampler(dim)                                       # lay mau N32 tai khop
+        if self.front_aux:
+            self.front_head = FrontSurfHead(dim)
+        if self.deform_bone:
+            self.bone_readers = nn.ModuleList([DeformBoneReader(dim) for _ in range(self.n_dec)])
+        if self.nce_proj:
+            self.nce_head = nn.Sequential(nn.LayerNorm(dim), nn.Linear(dim, 128))
         self.cam_embed = CLIFFCamEmbed(dim) if self.use_cam_bbox else None
 
         self.stage1 = SkeletonFirst(dim, drop3d_sample=drop3d_sample, drop3d_joint=drop3d_joint,
@@ -641,7 +799,8 @@ class SFHead(nn.Module):
         self.fusion_blocks = nn.ModuleList([SFFusionBlock(dim, use_bi_attn=use_bi_attn, dist_bias=dist_bias,
                                                           smpl_in_fusion=smpl_in_fusion) for _ in range(self.n_dec)])
         # [SF-lean §123] HyperGCN chi o tang dau va tang cuoi (§102 / §113b: L1-L2 khong dong gop cho khung xuong)
-        self.refine_steps = nn.ModuleList([SFRefineStep(dim, use_hgcn=(i == 0 or i == self.n_dec - 1))
+        self.refine_steps = nn.ModuleList([SFRefineStep(dim, use_hgcn=(i == 0 or i == self.n_dec - 1),
+                                                        deform_bone=self.deform_bone)
                                            for i in range(self.n_dec)])
         # [SF-lean §123] diem doc anh: 17 khop + 2 diem tren moi xuong (1/3, 2/3)
         self.register_buffer('rd_p', torch.tensor([p for p, _ in H36M_BONES], dtype=torch.long), persistent=False)
@@ -660,6 +819,8 @@ class SFHead(nn.Module):
         self.human_model = SMPLModel()
         self.human_model_layer = self.human_model.layer['neutral']
         self.register_buffer('joint_regressor_t', torch.from_numpy(self.human_model.joint_regressor).float())
+        if self.front_aux:
+            self.register_buffer('vert_part_id', build_smpl_vert_part_id(self.human_model_layer), persistent=False)
 
     def project(self, j3d, ref_xy, w_ref):
         """Diem doc anh = hinh chieu weak-perspective cua j3d (DETACH) khop vao 2D Refiner (trong so 1 / b^2).
@@ -693,6 +854,17 @@ class SFHead(nn.Module):
             n8, n16, f32_feat = self.ccff_mod(mem2d.transpose(1, 2).reshape(B, D, h, w), f16_feat, f32)
             mem2d = n8.flatten(2).transpose(1, 2).to(mem2d.dtype)
             f16_feat = n16.to(f16_feat.dtype)
+        front_vown = front_depth = front_part = front_cat = None
+        if self.front_aux:
+            front_vown, front_depth, front_part = self.front_head(f16_feat)
+            front_cat = torch.cat([torch.sigmoid(front_vown.detach()),
+                                   front_depth.detach(),
+                                   torch.softmax(front_part.detach(), dim=1)], dim=1)   # (B, 17, 16, 16)
+        if cam_bbox is not None:
+            d_raw = torch.stack([cam_bbox[:, 0], cam_bbox[:, 1], torch.ones_like(cam_bbox[:, 0])], dim=-1).float()
+            d_ray = d_raw / torch.sqrt((d_raw ** 2).sum(dim=-1, keepdim=True) + 1e-8)
+        else:
+            d_ray = fmap.new_tensor([0.0, 0.0, 1.0], dtype=torch.float32)[None].expand(B, -1)
         if self.cam_embed is not None:
             assert cam_bbox is not None, 'v10_cam_bbox can cam_bbox (B, 3)'
             cam_j, cam_r, cam_c = self.cam_embed(cam_bbox, fmap.dtype)
@@ -714,17 +886,29 @@ class SFHead(nn.Module):
         body_tok = None
         params = None
         align_mm0 = None
+        bone_raw_last = bone_xy_last = None
         for i in range(self.n_dec):
-            uv = (self.read_pts(xy) + 1.0) * 0.5                                     # (B, 49, 2) in (0, 1)
-            if self.ccff and i == self.ccff_n32_layer:
-                sample_feat, sample_pos = self.f32_sampler(f32_feat, uv)              # [§113] N32
+            use_n32 = self.ccff and (i == self.ccff_n32_layer)
+            sampler_i = self.f32_sampler if use_n32 else self.f16_sampler
+            fmap_i = f32_feat if use_n32 else f16_feat
+            bone_vis = bone_evid = None
+            if self.deform_bone:
+                uv_j = (xy + 1.0) * 0.5                                             # (B, 17, 2) in (0, 1)
+                jf_i, jp_i = sampler_i(fmap_i, uv_j)
+                s_wp = torch.exp(wp_feat[:, 0:1].detach().float())
+                bone_vis, bone_pos, bone_evid, bone_raw_last, bone_xy_last = self.bone_readers[i](
+                    fmap_i, sampler_i.pos_mlp, joint_tok, j3d, xy, s_wp, d_ray, front_cat=front_cat)
+                sample_feat = torch.cat([jf_i, bone_vis], dim=1)                    # (B, 33, D)
+                sample_pos = torch.cat([jp_i, bone_pos], dim=1)
             else:
-                sample_feat, sample_pos = self.f16_sampler(f16_feat, uv)              # F16 / N16
+                uv = (self.read_pts(xy) + 1.0) * 0.5                                # (B, 49, 2) in (0, 1)
+                sample_feat, sample_pos = sampler_i(fmap_i, uv)
             qpos_2d = sine_pos_pts(xy, D, h, w).to(joint_tok.dtype)
             smpl_tok, joint_tok, mem2d = self.fusion_blocks[i](
                 smpl_tok, joint_tok, smpl_pos, self.qpos3d(j3d), qpos_2d, mem2d, mpos2d, sample_feat, sample_pos,
                 xy=xy, hw=(h, w))
-            joint_tok, body_tok, j3d, s_logit, s_bz = self.refine_steps[i](joint_tok, j3d, body_tok)
+            joint_tok, body_tok, j3d, s_logit, s_bz = self.refine_steps[i](
+                joint_tok, j3d, body_tok, bone_vis=bone_vis, bone_evid=bone_evid)
             sign_logits.append(s_logit)
             sign_bz.append(s_bz)
             j17_layers.append(j3d)
@@ -770,6 +954,19 @@ class SFHead(nn.Module):
         result['sf_sign_logits'] = torch.stack(sign_logits, dim=1)                   # (B, L, 16) [SF-lean]
         result['sf_sign_bz'] = torch.stack(sign_bz, dim=1)                           # (B, L, 16) dz xuong dau vao tang
         if is_train:
+            if self.front_aux:
+                result['sf_front_vown'] = front_vown
+                result['sf_front_depth'] = front_depth
+                result['sf_front_part'] = front_part
+            if self.nce_proj:
+                if bone_raw_last is None:
+                    mid_xy = 0.5 * (xy[:, self.rd_p] + xy[:, self.rd_c])             # (B, 16, 2)
+                    bf = F.grid_sample(f16_feat.float(), mid_xy[:, :, None, :], mode='bilinear', align_corners=False)
+                    bone_raw_last = bf.squeeze(-1).transpose(1, 2)
+                    bone_xy_last = mid_xy
+                result['sf_bone_nce'] = self.nce_head(bone_raw_last.float())         # (B, 16, 128)
+                result['sf_bone_xy'] = bone_xy_last.detach().float()                 # (B, 16, 2)
+                result['sf_nce_grid16'] = self.nce_head(f16_feat.float().flatten(2).transpose(1, 2))   # (B, 256, 128)
             # v9_reproj: tinh tren diem doc anh (= chieu j3d detach) -> chi de log, khong co gradient
             result['v9_rp_xy'] = torch.stack(rp_xys[1:], dim=1)                      # (B, L, 17, 2)
             result['v9_rp_ref'] = rp_xys[0].detach()
@@ -850,6 +1047,9 @@ class SFNet(nn.Module):
             ccff_n32_layer=int(cfg.MODEL.get('sf_ccff_n32_layer', 2)),
             ccff_csp_n=int(cfg.MODEL.get('sf_ccff_csp_n', 2)),
             align_iters=int(cfg.MODEL.get('sf_head_align_iters', 0)),
+            front_aux=bool(cfg.MODEL.get('sf_front_aux', False)),
+            deform_bone=bool(cfg.MODEL.get('sf_deform_bone', False)),
+            nce_proj=bool(cfg.MODEL.get('sf_nce_proj', False)),
         )
         self.ccff = bool(cfg.MODEL.get('sf_ccff', False))                           # [§113] V11Net.forward doc co nay
         n_par = sum(p.numel() for p in self.smpl_model.parameters() if p.requires_grad) / 1e6
@@ -859,6 +1059,8 @@ class SFNet(nn.Module):
               f'no_smpl_fusion {cfg.MODEL.get("sf_no_smpl_fusion", False)} | '
               f'head_g {cfg.MODEL.get("sf_head_g", False)}/{cfg.MODEL.get("sf2_fix_iters", 0)} | '
               f'align_iters {cfg.MODEL.get("sf_head_align_iters", 0)} | '
+              f'front_aux {cfg.MODEL.get("sf_front_aux", False)} | deform_bone {cfg.MODEL.get("sf_deform_bone", False)} | '
+              f'nce_proj {cfg.MODEL.get("sf_nce_proj", False)} | '
               f'ccff {cfg.MODEL.get("sf_ccff", False)}/L{cfg.MODEL.get("sf_ccff_n32_layer", 2)} | bi_attn {cfg.MODEL.get("v11_bi_attn", False)} | '
               f'corrupt_p {cfg.MODEL.get("v11_rr_corrupt_prob", 0.3)} | drop3d ({self.drop3d_sample}, '
               f'{cfg.MODEL.get("v11_drop3d_joint", 0.1)}) | head train {n_par:.2f}M | lifter {cfg.MODEL.imglift_checkpoint}')

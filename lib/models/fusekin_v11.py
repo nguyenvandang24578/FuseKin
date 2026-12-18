@@ -870,6 +870,99 @@ def _lift_depth_noise(P, flag, prob, bone_p, rot_deg):
     return P - P[:, :, 0:1]
 
 
+def _lift_depth_noise_all(P, flag, prob_h36m, prob_other, bone_p, tilt_std, rot_deg):
+    """[sflean_v2] Mo rong nhieu mo ho do sau lifter sang ca 4 bo train (H36M voi xac suat prob_h36m, cac bo khac voi
+    prob_other): (1) lat roi rac do sau nhanh con quanh khop cha (bone_p); (2) nhieu nghieng do sau lien tuc bao toan
+    do dai xuong 3D L_b tren 16 xuong H36M_BONES (cung eps cho lift va K gia thuyet -> giu std3); (3) xoay +-rot_deg."""
+    from models.img_lifter import H36M_BONES
+    B = P.shape[0]
+    dev, dt = P.device, P.dtype
+    if flag is not None:
+        p_sel = torch.where(flag.reshape(B).to(dev) > 0.5,
+                            torch.full((B,), float(prob_h36m), device=dev),
+                            torch.full((B,), float(prob_other), device=dev))
+    else:
+        p_sel = torch.full((B,), float(prob_other), device=dev)
+    sel = torch.rand(B, device=dev) < p_sel
+    if not bool(sel.any()):
+        return P
+    P = P.clone()
+    for par, ch in _LNOISE_BONES:
+        m = sel & (torch.rand(B, device=dev) < float(bone_p))
+        if not bool(m.any()):
+            continue
+        ch = list(ch)
+        z_old = P[:, :, ch, 2]
+        z_new = 2.0 * P[:, :, par:par + 1, 2] - z_old
+        P[:, :, ch, 2] = torch.where(m[:, None, None], z_new, z_old)
+    if float(tilt_std) > 0.0:
+        eps = torch.randn(B, 1, len(H36M_BONES), device=dev, dtype=dt) * float(tilt_std) * sel.to(dt)[:, None, None]
+        J = [P[:, :, 0]] + [None] * (N_JOINT - 1)
+        for k, (par, ch_k) in enumerate(H36M_BONES):
+            bv = P[:, :, ch_k] - P[:, :, par]                                           # (B, M, 3)
+            lb = torch.sqrt((bv ** 2).sum(dim=-1, keepdim=True) + 1e-6)
+            bt = torch.stack([bv[..., 0], bv[..., 1], bv[..., 2] + eps[:, :, k] * lb[..., 0]], dim=-1)
+            bt = bt * (lb / torch.sqrt((bt ** 2).sum(dim=-1, keepdim=True) + 1e-6))
+            J[ch_k] = J[par] + bt
+        P = torch.stack(J, dim=2)
+    if float(rot_deg) > 0.0:
+        ang = (torch.rand(B, device=dev, dtype=dt) * 2.0 - 1.0) * (float(rot_deg) * math.pi / 180.0) * sel.to(dt)
+        c, s = torch.cos(ang)[:, None, None], torch.sin(ang)[:, None, None]
+        x, y, z = P[..., 0], P[..., 1], P[..., 2]
+        P = torch.stack([c * x + s * z, y, -s * x + c * z], dim=-1)
+    return P - P[:, :, 0:1]
+
+
+def _batch_occ_paste(image, p2, m, prob):
+    """[sflean_v2] Dan mieng anh che khuat tu mau ke tiep trong batch len anh vao backbone Student (sau khi lifter da
+    chay tren anh sach). Tra (img_occ, m_occ, occ_frac16 (B, 1, 16, 16)) trong do occ_frac16 la ti le dien tich o 16x16
+    bi mieng dan de len (luon tra tensor cung shape de DataParallel gather dong nhat)."""
+    B, _, H, W = image.shape
+    dev = image.device
+    occ_px = image.new_zeros(B, 1, H, W)
+    if B < 2 or float(prob) <= 0.0:
+        return image, m, image.new_zeros(B, 1, 16, 16)
+    rnd = torch.rand(B, 8, device=dev).cpu().tolist()
+    img_out = image.clone()
+    m_out = m.clone()
+    xy_cpu = p2[..., :2].detach().float().cpu()
+    m_cpu = (m[..., 0].detach().float().cpu() > 0)
+    any_pasted = False
+    for b in range(B):
+        if rnd[b][0] >= float(prob):
+            continue
+        any_pasted = True
+        bh = max(16, int((0.20 + 0.24 * rnd[b][1]) * H))
+        bw = max(16, int((0.20 + 0.24 * rnd[b][2]) * W))
+        val_j = torch.nonzero(m_cpu[b] & (xy_cpu[b, :, 0].abs() < 0.85) & (xy_cpu[b, :, 1].abs() < 0.85),
+                              as_tuple=False).flatten()
+        if val_j.numel() > 0:
+            pick = int(val_j[min(int(rnd[b][3] * val_j.numel()), val_j.numel() - 1)].item())
+            cx = (float(xy_cpu[b, pick, 0].item()) + 1.0) * 0.5 * W + (rnd[b][4] * 2.0 - 1.0) * 16.0
+            cy = (float(xy_cpu[b, pick, 1].item()) + 1.0) * 0.5 * H + (rnd[b][5] * 2.0 - 1.0) * 16.0
+        else:
+            cx = 0.5 * W + (rnd[b][4] * 2.0 - 1.0) * 24.0
+            cy = 0.5 * H + (rnd[b][5] * 2.0 - 1.0) * 24.0
+        x1 = max(0, min(W - bw, int(cx - 0.5 * bw)))
+        y1 = max(0, min(H - bh, int(cy - 0.5 * bh)))
+        src_b = (b + 1) % B
+        sx1 = max(0, min(W - bw, int(0.5 * (W - bw) + (rnd[b][6] * 2.0 - 1.0) * 24.0)))
+        sy1 = max(0, min(H - bh, int(0.5 * (H - bh) + (rnd[b][7] * 2.0 - 1.0) * 24.0)))
+        img_out[b, :, y1:y1 + bh, x1:x1 + bw] = image[src_b, :, sy1:sy1 + bh, sx1:sx1 + bw]
+        occ_px[b, 0, y1:y1 + bh, x1:x1 + bw] = 1.0
+        if rnd[b][3] < 0.7:
+            nx1, nx2 = (x1 + 4.0) / W * 2.0 - 1.0, (x1 + bw - 4.0) / W * 2.0 - 1.0
+            ny1, ny2 = (y1 + 4.0) / H * 2.0 - 1.0, (y1 + bh - 4.0) / H * 2.0 - 1.0
+            in_box = ((p2[b, :, 0] > nx1) & (p2[b, :, 0] < nx2)
+                      & (p2[b, :, 1] > ny1) & (p2[b, :, 1] < ny2))
+            if int(((m_out[b, :, 0] > 0) & (~in_box)).sum().item()) >= 4:
+                m_out[b, in_box, 0] = 0.0
+    if not any_pasted:
+        return image, m, image.new_zeros(B, 1, 16, 16)
+    occ_frac16 = F.avg_pool2d(occ_px, kernel_size=H // 16, stride=W // 16)
+    return img_out, m_out, occ_frac16
+
+
 class V11Net(nn.Module):
     """Vo boc FuseKin v11: Backbone ResNet-50 SPIN + Refiner2D/ImgLifter dong bang + V11Head."""
 
@@ -987,12 +1080,25 @@ class V11Net(nn.Module):
             assert joints30 is not None, "jotr_pose_online can inputs['joints30'] / ['joints30_mask']"
             jpose = jotr_online.predict(image, joints30, joints30_mask, cam_bbox, vrot_flag)
         lift, hyp, ref_xy, ref_logb = self.lift(image, p2, m, cam_bbox, jpose)
-        if self.training and lnoise_flag is not None and bool(cfg.MODEL.get('sf_lift_noise_h36m', False)):
+        if self.training and bool(cfg.MODEL.get('sf_lift_noise_all', False)):
+            # [sflean_v2] nhieu mo ho do sau + nghieng lien tuc bao toan do dai xuong tren ca 4 bo train
+            PP = _lift_depth_noise_all(
+                torch.cat([lift[:, None], hyp], dim=1), lnoise_flag,
+                cfg.MODEL.get('sf_lift_noise_prob', 0.7), cfg.MODEL.get('sf_lift_noise_other_prob', 0.45),
+                cfg.MODEL.get('sf_lift_noise_bone_p', 0.25), cfg.MODEL.get('sf_lift_noise_tilt_std', 0.20),
+                cfg.MODEL.get('sf_lift_noise_rot_deg', 15.0))
+            lift, hyp = PP[:, 0], PP[:, 1:]
+        elif self.training and lnoise_flag is not None and bool(cfg.MODEL.get('sf_lift_noise_h36m', False)):
             # [§100] nhieu do sau cho pose lifter, chi mau H36M (lifted_joints_3d / log 'lift' la pose DA them nhieu)
             PP = _lift_depth_noise(torch.cat([lift[:, None], hyp], dim=1), lnoise_flag,
                                    cfg.MODEL.get('sf_lift_noise_prob', 0.7), cfg.MODEL.get('sf_lift_noise_bone_p', 0.25),
                                    cfg.MODEL.get('sf_lift_noise_rot_deg', 15.0))
             lift, hyp = PP[:, 0], PP[:, 1:]
+        occ_frac16 = None
+        img_bb = image
+        occ_prob = float(cfg.TRAIN.get('sf_occ_paste_prob', 0.0))
+        if self.training and is_train and occ_prob > 0.0:
+            img_bb, m, occ_frac16 = _batch_occ_paste(image, p2, m, occ_prob)
         if self.training and self.joint_drop > 0:
             m = m * (torch.rand_like(m) >= self.joint_drop).float()
 
@@ -1026,11 +1132,15 @@ class V11Net(nn.Module):
 
         if getattr(self, 'ccff', False):
             # [§113 sf_ccff] SF + CCFF: can them layer2 (32x32) cho tron da muc
-            fmap, _, f16, f32 = self.backbone(image, heatmap=heat, return_f16=True, return_f32=True)
-            return self.smpl_model(fmap, f16, p2[..., :2].float(), m, is_train=is_train,
-                                   cam_bbox=cam_bbox.float(),
-                                   lift=lift, hyp=hyp, ref_xy=ref_xy, ref_logb=ref_logb, keep_s=keep_s, f32=f32)
-        fmap, _, f16 = self.backbone(image, heatmap=heat, return_f16=True)
-        return self.smpl_model(fmap, f16, p2[..., :2].float(), m, is_train=is_train,
-                               cam_bbox=cam_bbox.float(),
-                               lift=lift, hyp=hyp, ref_xy=ref_xy, ref_logb=ref_logb, keep_s=keep_s)
+            fmap, _, f16, f32 = self.backbone(img_bb, heatmap=heat, return_f16=True, return_f32=True)
+            out = self.smpl_model(fmap, f16, p2[..., :2].float(), m, is_train=is_train,
+                                  cam_bbox=cam_bbox.float(),
+                                  lift=lift, hyp=hyp, ref_xy=ref_xy, ref_logb=ref_logb, keep_s=keep_s, f32=f32)
+        else:
+            fmap, _, f16 = self.backbone(img_bb, heatmap=heat, return_f16=True)
+            out = self.smpl_model(fmap, f16, p2[..., :2].float(), m, is_train=is_train,
+                                  cam_bbox=cam_bbox.float(),
+                                  lift=lift, hyp=hyp, ref_xy=ref_xy, ref_logb=ref_logb, keep_s=keep_s)
+        if occ_frac16 is not None:
+            out['sf_occ_frac16'] = occ_frac16
+        return out

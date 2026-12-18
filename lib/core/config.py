@@ -252,6 +252,11 @@ cfg.MODEL.sf_lift_noise_h36m = False
 cfg.MODEL.sf_lift_noise_prob = 0.7
 cfg.MODEL.sf_lift_noise_bone_p = 0.25
 cfg.MODEL.sf_lift_noise_rot_deg = 15.0
+# [sflean_v2, 2026-12-18] Mo rong nhieu mo ho do sau lifter sang ca 4 bo train (khong chi H36M) + nhieu nghieng do sau
+#   lien tuc bao toan do dai xuong (dz + eps * L, chuan hoa ve L) de Student khong y lai vao lift. Mac dinh TAT.
+cfg.MODEL.sf_lift_noise_all = False
+cfg.MODEL.sf_lift_noise_other_prob = 0.45
+cfg.MODEL.sf_lift_noise_tilt_std = 0.20
 cfg.MODEL.hpe_dim = 256                # chieu token fusion (embed_dim)
 cfg.MODEL.TEACHER = './experiment/teacher/checkpoint'   # checkpoint Teacher (Student KD / khoi tao)
 
@@ -417,6 +422,12 @@ cfg.MODEL.sf_ccff_csp_n = 2         # so conv 3x3 trong moi khoi CSP
 #   cuoi theo sai lech 3D trong he chuan than R_root^T (J_h36m(mesh) - ctx.detach()), giu nguyen shape / cam va giu
 #   giam sat nhip 0 luc train de nuoi joint_tok. 0 = TAT (mac dinh, giu nguyen hanh vi va checkpoint sflean).
 cfg.MODEL.sf_head_align_iters = 0
+# [sflean_v2, 2026-12-18] FrontSurfHead tren N16 (v_own + d_front + p_part 15 lop) + DeformBoneReader (3 diem linh hoat
+#   doc than xuong, cong V_own, bang chung do sau mat truoc + la ban lat dau bao toan do dai xuong) + Bone InfoNCE proj.
+#   Tat ca mac dinh TAT (= giu nguyen 100% hanh vi va state_dict cua sflean / sflean_align2).
+cfg.MODEL.sf_front_aux = False
+cfg.MODEL.sf_deform_bone = False
+cfg.MODEL.sf_nce_proj = False
 cfg.MODEL.v11_dim = 256
 cfg.MODEL.v11_enc_layers = 3
 cfg.MODEL.v11_dec_layers = 4
@@ -603,6 +614,13 @@ cfg.TRAIN = edict()
 # [SF-lean §123] BCE dau do sau tung xuong (moi tang GD2) + nguong |dz GT| (m) de tinh xuong
 cfg.TRAIN.sf_sign_w = 0.0
 cfg.TRAIN.sf_sign_min_dz = 0.03
+# [sflean_v2, 2026-12-18] pos_weight BCE dau xuong (1.0 = nhu cu), dan che khuat online trong batch (0 = tat),
+#   loss phu be mat lop truoc FrontSurfHead (0 = tat), va InfoNCE dau do sau xuong & vat che (0 = tat).
+cfg.TRAIN.sf_sign_pos_w = 1.0
+cfg.TRAIN.sf_occ_paste_prob = 0.0
+cfg.TRAIN.sf_front_w = 0.0
+cfg.TRAIN.sf_nce_w = 0.0
+cfg.TRAIN.sf_nce_tau = 0.10
 cfg.TRAIN.print_freq = 20
 cfg.TRAIN.batch_size = 32
 cfg.TRAIN.shuffle = True
