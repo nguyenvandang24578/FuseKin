@@ -746,6 +746,125 @@ class PhysOrderHead(nn.Module):
 
 
 # ============================================================================================================
+# [§127 sf_head_res24] 24 query goc xoay SMPL sua phan du tren nhip 0 cua PhysOrderHead
+#   SMPL : 0 Pelvis 1 L_Hip 2 R_Hip 3 Spine1 4 L_Knee 5 R_Knee 6 Spine2 7 L_Ankle 8 R_Ankle 9 Spine3 10 L_Foot
+#          11 R_Foot 12 Neck 13 L_Collar 14 R_Collar 15 Head 16 L_Shoulder 17 R_Shoulder 18 L_Elbow 19 R_Elbow
+#          20 L_Wrist 21 R_Wrist 22 L_Hand 23 R_Hand
+#   H36M : 0 Pelvis 1 RHip 2 RKnee 3 RAnkle 4 LHip 5 LKnee 6 LAnkle 7 Torso 8 Neck 9 Nose 10 Head 11 LShoulder
+#          12 LElbow 13 LWrist 14 RShoulder 15 RElbow 16 RWrist
+# ============================================================================================================
+SMPL24_FROM_H36M17 = (0, 4, 1, 7, 5, 2, 7, 6, 3, 8, 6, 3, 8, 8, 8, 10, 11, 14, 12, 15, 13, 16, 13, 16)
+SMPL24_HAS_PAIR = (1, 1, 1, 0, 1, 1, 0, 1, 1, 0, 0, 0, 1, 0, 0, 0, 1, 1, 1, 1, 1, 1, 0, 0)   # 1 = gan 1-1
+N_RES24 = 22                                                                     # bo 2 ban tay (22, 23) = 0
+
+
+class SMPL24ResHead(nn.Module):
+    """[§127] Khoi tao tu nhip 0 (root_6d, VPoser z) -> R_0 cuc bo (B, 24, 3, 3). Moi query khop k =
+    LN(id_k + Linear([R_0 6D, e_pos, e_dir, has_pair]) + Linear(joint_tok H36M tuong ung)); e_pos / e_dir = lech vi tri /
+    huong xuong giua J_h36m(mesh_0) va ctx.detach() tren 17 khop H36M trong he chuan than R_root^T, gan sang 24 khop.
+    n_layers x DecLayer2: self-attn 24 query, cross-attn doc [64 o mem2d | N16 tai hinh chieu khop SMPL cua mesh_0].
+    Ra delta 6D (B, 22, 6), lop ra khoi tao 0 -> R_new[k] = R_0[k] @ rot6d(I + gate * delta[k]) (luc dau = nhip 0)."""
+
+    def __init__(self, dim, n_layers=2, vown_gate=False):
+        super().__init__()
+        import os
+        import numpy as np
+        self.vown_gate = bool(vown_gate)
+        self.register_buffer('map17', torch.tensor(SMPL24_FROM_H36M17, dtype=torch.long), persistent=False)
+        self.register_buffer('has_pair', torch.tensor(SMPL24_HAS_PAIR, dtype=torch.float32).reshape(1, 24, 1),
+                             persistent=False)
+        par = [0] * N_JOINT
+        for pa, ch in H36M_BONES:
+            par[ch] = pa
+        self.register_buffer('par17', torch.tensor(par, dtype=torch.long), persistent=False)
+        reg_path = os.path.join(cfg.DATASET.jotr_data_root, 'Human36M', 'J_regressor_h36m_correct.npy')
+        self.register_buffer('j_h36m', torch.from_numpy(np.load(reg_path).astype('float32')), persistent=False)
+        self.register_buffer('ident6d', torch.eye(3, dtype=torch.float32)[:, :2].reshape(1, 1, 6), persistent=False)
+        self.joint_id = nn.Embedding(24, dim)
+        self.geom_in = nn.Linear(13, dim)                                            # [R_0 6D | e_pos 3 | e_dir 3 | co 1]
+        self.tok_in = nn.Linear(dim, dim)
+        self.q_norm = nn.LayerNorm(dim)
+        self.layers = nn.ModuleList([DecLayer2(dim, nhead=8) for _ in range(int(n_layers))])
+        for m in self.layers:
+            for prm in m.parameters():
+                if prm.dim() > 1:
+                    nn.init.xavier_uniform_(prm)
+        self.delta_out = nn.Linear(dim, 6)
+        nn.init.zeros_(self.delta_out.weight)                                        # luc dau R_new = R_0
+        nn.init.zeros_(self.delta_out.bias)
+
+    def forward(self, owner, p_0, joint_tok, j3d, mem2d, mpos2d, f16_feat, wp_feat, hw, is_train, cam_bbox,
+                front_vown=None):
+        from models.fusekin_v11 import aa_to_rotmat_safe
+        root_6d, vposer_z, shape, cam = p_0
+        B, D = joint_tok.shape[0], joint_tok.shape[-1]
+        h, w = hw
+        R_root = rot6d_to_rotmat(root_6d.float()).reshape(B, 3, 3)
+        body_aa = owner.vposer(vposer_z).float()                                     # (B, 23, 3)
+        R_body = aa_to_rotmat_safe(body_aa.reshape(-1, 3)).reshape(B, 23, 3, 3)
+        R_0 = torch.cat([R_root[:, None], R_body], dim=1)                             # (B, 24, 3, 3) cuc bo, giu grad
+
+        with torch.no_grad():                                                        # hinh hoc nhip 0 = dac trung vao
+            aa0 = torch.cat([rotmat_to_aa_safe(R_root).reshape(B, 1, 3), body_aa], dim=1)
+            aa0 = torch.cat([aa0[:, :22], torch.zeros_like(aa0[:, 22:])], dim=1).reshape(B, 72)
+            m0, jt0 = owner.human_model_layer(aa0, shape.detach().float(), aa0.new_zeros(B, 3))
+            j17 = torch.einsum('jv,bvc->bjc', self.j_h36m, m0.float())
+            root0 = j17[:, 0:1]
+            j17 = j17 - root0
+            j24 = jt0[:, :24].float() - root0                                          # khop SMPL, cung goc Pelvis H36M
+            ctx = (j3d.float() - j3d[:, 0:1].float()).detach()
+            err0_mm = torch.norm(j17 - ctx, dim=-1).mean(dim=-1) * 1000.0
+            Rt = R_root.detach()
+            jm_c = torch.einsum('bji,bkj->bki', Rt, j17)                             # he chuan than R_root^T
+            jc_c = torch.einsum('bji,bkj->bki', Rt, ctx)
+            e_pos = (jm_c - jc_c) * 10.0                                             # dm
+            bm = jm_c - jm_c[:, self.par17]
+            bc = jc_c - jc_c[:, self.par17]
+            e_dir = (bm / torch.norm(bm, dim=-1, keepdim=True).clamp_min(1e-6)
+                     - bc / torch.norm(bc, dim=-1, keepdim=True).clamp_min(1e-6))     # Pelvis: 0
+            s_wp = torch.exp(wp_feat[:, 0:1].detach().float())[:, None]              # (B, 1, 1)
+            t_wp = wp_feat[:, 1:3].detach().float()[:, None]                          # (B, 1, 2)
+            xy24 = (s_wp * j24[..., :2] + t_wp).clamp(-1.0 + 1e-4, 1.0 - 1e-4)        # (B, 24, 2) cung phep chieu ctx
+
+        geom = torch.cat([R_0[..., :2].reshape(B, 24, 6).detach(), e_pos[:, self.map17], e_dir[:, self.map17],
+                          self.has_pair.expand(B, -1, -1)], dim=-1)                   # (B, 24, 13)
+        tok = self.tok_in(joint_tok[:, self.map17])                                  # giu grad -> nuoi GD2
+        q = self.q_norm(self.joint_id.weight[None] + self.geom_in(geom.to(tok.dtype)) + tok)
+        qpos_sa = self.joint_id.weight[None].expand(B, -1, -1)
+        qpos_ca = sine_pos_pts(xy24, D, h, w).to(q.dtype)
+        samp, samp_pos = owner.f16_sampler(f16_feat, (xy24 + 1.0) * 0.5)            # N16 tai khop SMPL (B, 24, D)
+        mem = torch.cat([mem2d, samp.to(mem2d.dtype)], dim=1)
+        mpos = torch.cat([mpos2d, samp_pos.to(mpos2d.dtype)], dim=1)
+        for layer in self.layers:
+            q = layer(q, qpos_sa, qpos_ca, mem, mpos)
+        delta = self.delta_out(q[:, :N_RES24]).float()                               # (B, 22, 6)
+
+        gate = delta.new_ones(B, N_RES24, 1)
+        if self.vown_gate and front_vown is not None:                                # [tuy chon, sflean_v2] khop bi che -> tin VPoser
+            g = F.grid_sample(front_vown.detach().float(), xy24[:, :N_RES24, None, :], mode='bilinear',
+                              align_corners=False)                                   # (B, 1, 22, 1)
+            gate = torch.sigmoid(g.squeeze(-1).transpose(1, 2))                      # (B, 22, 1)
+        dR = rot6d_to_rotmat((self.ident6d + gate * delta).reshape(-1, 6)).reshape(B, N_RES24, 3, 3)
+        R_new = torch.cat([torch.matmul(R_0[:, :N_RES24], dR), R_0[:, N_RES24:]], dim=1)
+        aa_new = rotmat_to_aa_safe(R_new.reshape(-1, 3, 3)).reshape(B, 24, 3)
+        out = owner.smpl_from_aa_v10(aa_new, shape, cam, is_train, cam_bbox)
+        out['v10_vposer_z'] = vposer_z
+
+        with torch.no_grad():
+            tr = dR.diagonal(dim1=-2, dim2=-1).sum(-1)
+            deg = torch.rad2deg(torch.acos(((tr - 1.0) * 0.5).clamp(-1.0, 1.0)))     # (B, 22) goc bu tung khop
+            j17e = torch.einsum('jv,bvc->bjc', self.j_h36m, out['smpl_mesh_cam'].float())
+            j17e = j17e - j17e[:, 0:1]
+            err_mm = torch.norm(j17e - ctx, dim=-1).mean(dim=-1) * 1000.0
+        out['sf_res24_delta'] = delta
+        out['sf_res24_deg'] = deg
+        out['sf_align_mm0'] = err0_mm                                                # mesh - ctx truoc res24
+        out['sf_align_mm'] = err_mm                                                  # mesh - ctx sau res24
+        out['sf_pose_mocap_only'] = True                                             # smpl_pose cuoi chi tren mocap
+        return out
+
+
+# ============================================================================================================
 # Mang chinh
 # ============================================================================================================
 class SFHead(nn.Module):
@@ -760,7 +879,7 @@ class SFHead(nn.Module):
                  drop3d_sample=0.2, drop3d_joint=0.1, rr_corrupt_prob=0.3, n_gcn=2,
                  gcn_mode='plain', layer_rr=False, dist_bias=False, smpl_in_fusion=True, head_g=False, n_fix=0,
                  ccff=False, ccff_n32_layer=2, ccff_csp_n=2, align_iters=0,
-                 front_aux=False, deform_bone=False, nce_proj=False):
+                 front_aux=False, deform_bone=False, nce_proj=False, res24_layers=0, res24_vown_gate=False):
         super().__init__()
         self.dim = int(dim)
         self.head_g = bool(head_g)
@@ -809,6 +928,10 @@ class SFHead(nn.Module):
         assert not (head_g or layer_rr or dist_bias), '[SF-lean] da bo head_g / layer_rr / dist_bias'
         self.head = PhysOrderHead(dim, vposer_ckpt=vposer_ckpt, align_iters=align_iters)
         self.vposer = self.head.vposer
+        # [§127 sf_head_res24] thay align (khong chay chong)
+        assert int(res24_layers) == 0 or int(align_iters) == 0, '[§127] sf_head_res24 thay sf_head_align_iters'
+        self.res24 = (SMPL24ResHead(dim, n_layers=int(res24_layers), vown_gate=res24_vown_gate)
+                      if int(res24_layers) > 0 else None)
 
         for m in list(self.img_enc) + [b.joint_from_img for b in self.fusion_blocks]:
             for p in m.parameters():
@@ -886,6 +1009,7 @@ class SFHead(nn.Module):
         body_tok = None
         params = None
         align_mm0 = None
+        res_out = None
         bone_raw_last = bone_xy_last = None
         for i in range(self.n_dec):
             use_n32 = self.ccff and (i == self.ccff_n32_layer)
@@ -918,7 +1042,15 @@ class SFHead(nn.Module):
             if last or is_train:
                 # GD 3: head 1 lan o tang cuoi; luc train ap phu (chung trong so) o tang giua chi de tinh loss
                 qpos_2d_new = sine_pos_pts(xy, D, h, w).to(joint_tok.dtype)
-                if last and self.head.align_iters > 0:
+                if last and self.res24 is not None:
+                    # [§127] nhip 0 PhysOrderHead (vao refine_history nuoi joint_tok) -> 24 query sua phan du 6D
+                    p_0 = self.head(smpl_tok, smpl_pos, joint_tok, qpos_2d_new, body_tok, j3d, mem2d, mpos2d,
+                                    wp_feat, cam_r, cam_c)
+                    if is_train:
+                        hist_params.append(p_0)
+                    res_out = self.res24(self, p_0, joint_tok, j3d, mem2d, mpos2d, f16_feat, wp_feat, (h, w),
+                                         is_train, cam_bbox, front_vown=front_vown)
+                elif last and self.head.align_iters > 0:
                     p_0, vz_h = self.head(smpl_tok, smpl_pos, joint_tok, qpos_2d_new, body_tok, j3d, mem2d, mpos2d,
                                           wp_feat, cam_r, cam_c, return_vz_h=True)
                     if is_train:
@@ -933,8 +1065,9 @@ class SFHead(nn.Module):
                     else:
                         hist_params.append(p_i)
 
-        # GD 4: VPoser + SMPL
-        result = self.head.decode(self, params, is_train=is_train, cam_bbox=cam_bbox)
+        # GD 4: VPoser + SMPL (res24 da tu giai ma)
+        result = res_out if res_out is not None else self.head.decode(self, params, is_train=is_train,
+                                                                       cam_bbox=cam_bbox)
         result['refine_history'] = [self.head.decode(self, p, is_train=is_train, cam_bbox=cam_bbox)
                                     for p in hist_params] if is_train else []
         if is_train and align_mm0 is not None:
@@ -1050,6 +1183,9 @@ class SFNet(nn.Module):
             front_aux=bool(cfg.MODEL.get('sf_front_aux', False)),
             deform_bone=bool(cfg.MODEL.get('sf_deform_bone', False)),
             nce_proj=bool(cfg.MODEL.get('sf_nce_proj', False)),
+            res24_layers=(int(cfg.MODEL.get('sf_head_res24_layers', 2))
+                          if bool(cfg.MODEL.get('sf_head_res24', False)) else 0),        # [§127]
+            res24_vown_gate=bool(cfg.MODEL.get('sf_head_res24_vown_gate', False)),
         )
         self.ccff = bool(cfg.MODEL.get('sf_ccff', False))                           # [§113] V11Net.forward doc co nay
         n_par = sum(p.numel() for p in self.smpl_model.parameters() if p.requires_grad) / 1e6
@@ -1059,6 +1195,8 @@ class SFNet(nn.Module):
               f'no_smpl_fusion {cfg.MODEL.get("sf_no_smpl_fusion", False)} | '
               f'head_g {cfg.MODEL.get("sf_head_g", False)}/{cfg.MODEL.get("sf2_fix_iters", 0)} | '
               f'align_iters {cfg.MODEL.get("sf_head_align_iters", 0)} | '
+              f'res24 {cfg.MODEL.get("sf_head_res24", False)}/{cfg.MODEL.get("sf_head_res24_layers", 2)}'
+              f'/vown {cfg.MODEL.get("sf_head_res24_vown_gate", False)} | '
               f'front_aux {cfg.MODEL.get("sf_front_aux", False)} | deform_bone {cfg.MODEL.get("sf_deform_bone", False)} | '
               f'nce_proj {cfg.MODEL.get("sf_nce_proj", False)} | '
               f'ccff {cfg.MODEL.get("sf_ccff", False)}/L{cfg.MODEL.get("sf_ccff_n32_layer", 2)} | bi_attn {cfg.MODEL.get("v11_bi_attn", False)} | '

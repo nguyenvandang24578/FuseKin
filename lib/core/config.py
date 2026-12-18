@@ -422,6 +422,11 @@ cfg.MODEL.sf_ccff_csp_n = 2         # so conv 3x3 trong moi khoi CSP
 #   cuoi theo sai lech 3D trong he chuan than R_root^T (J_h36m(mesh) - ctx.detach()), giu nguyen shape / cam va giu
 #   giam sat nhip 0 luc train de nuoi joint_tok. 0 = TAT (mac dinh, giu nguyen hanh vi va checkpoint sflean).
 cfg.MODEL.sf_head_align_iters = 0
+# [§127 sf_head_res24] (2026-12-19, nguoi dung duyet) 24 query goc xoay SMPL sua phan du 6D tren nhip 0 cua
+#   PhysOrderHead (thay align, khong chay chong). Mac dinh TAT.
+cfg.MODEL.sf_head_res24 = False
+cfg.MODEL.sf_head_res24_layers = 2
+cfg.MODEL.sf_head_res24_vown_gate = False   # chi co tac dung khi sf_front_aux (sflean_v2)
 # [sflean_v2, 2026-12-18] FrontSurfHead tren N16 (v_own + d_front + p_part 15 lop) + DeformBoneReader (3 diem linh hoat
 #   doc than xuong, cong V_own, bang chung do sau mat truoc + la ban lat dau bao toan do dai xuong) + Bone InfoNCE proj.
 #   Tat ca mac dinh TAT (= giu nguyen 100% hanh vi va state_dict cua sflean / sflean_align2).
@@ -611,6 +616,7 @@ cfg.MODEL.v3_pose2d_drop_prob = 0.05
 
 """ Train Detail """
 cfg.TRAIN = edict()
+cfg.TRAIN.sf_res24_reg_w = 0.01            # [§127] phat ||delta_6d||^2 cua res24
 # [SF-lean §123] BCE dau do sau tung xuong (moi tang GD2) + nguong |dz GT| (m) de tinh xuong
 cfg.TRAIN.sf_sign_w = 0.0
 cfg.TRAIN.sf_sign_min_dz = 0.03

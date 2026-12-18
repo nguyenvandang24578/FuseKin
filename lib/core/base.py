@@ -270,6 +270,9 @@ def _smpl_hard_losses(trainer, model_output, targets, meta, gt_fit_joint_cam, fi
         nll = (err_j.detach() * torch.exp(-log_sigma)[None] + log_sigma[None]) * vj
         sigma_nll = nll.sum() / vj.sum().clamp_min(1.0)
     fit_pose_valid = meta['fit_param_valid'].cuda() * is_valid_fit[:, None]
+    if model_output.get('sf_pose_mocap_only', False):
+        # [§127] dau ra res24 cuoi: smpl_pose chi tren mau mocap (bo nhan gia NeuralAnnot COCO / CrowdPose)
+        fit_pose_valid = fit_pose_valid * meta['is_3D'].cuda().float().reshape(-1)[:, None]
     fit_shape_valid = is_valid_fit[:, None]
     if 'smpl_valid' in meta:
         # [§92] fit SMPL lech mocap > 25 mm / khong co fit -> tat loss pose / shape / mesh, giu loss khop (nhu JOTR)
@@ -1506,6 +1509,18 @@ class Student_Trainer:
             if 'sf_align_mm' in model_output:
                 sf_stats['sf_align_mm0'] = float(model_output['sf_align_mm0'].float().mean().item())
                 sf_stats['sf_align_mm'] = float(model_output['sf_align_mm'].float().mean().item())
+            # [§127] phat nhe delta 6D cua res24 + goc bu tung khop (do)
+            if 'sf_res24_delta' in model_output:
+                r24_reg = (model_output['sf_res24_delta'].float() ** 2).mean()
+                r24_w = float(cfg.TRAIN.get('sf_res24_reg_w', 0.0))
+                if r24_w > 0.0:
+                    loss = loss + r24_w * r24_reg
+                with torch.no_grad():
+                    jd = model_output['sf_res24_deg'].float().mean(0)                   # (22,)
+                    sf_stats['sf_res24_reg'] = float(r24_reg.item())
+                    sf_stats['sf_res24_deg'] = float(jd.mean().item())
+                    for k in range(jd.shape[0]):
+                        sf_stats[f'sf_res24_j{k}'] = float(jd[k].item())
             # [sflean_v2] Loss phu be mat lop truoc tren N16 + InfoNCE dau do sau xuong & vat che
             front_w = float(cfg.TRAIN.get('sf_front_w', 0.0))
             if front_w > 0.0 and 'sf_front_vown' in model_output:
@@ -1674,6 +1689,15 @@ class Student_Trainer:
               + (f' | front: {avg["sf_front"]:.3f} (v {avg["sf_vown_acc"]:.3f}, d {avg["sf_dfront_mm"]:.1f}mm, '
                  f'p {avg["sf_part_acc"]:.3f})' if 'sf_front' in avg else '')
               + (f' | nce: {avg["sf_nce"]:.3f} (gap {avg["sf_nce_gap"]:+.3f})' if 'sf_nce' in avg else ''))
+        if 'sf_res24_deg' in avg:                                                    # [§127]
+            nm24 = ('Pelvis', 'L_Hip', 'R_Hip', 'Spine1', 'L_Knee', 'R_Knee', 'Spine2', 'L_Ankle', 'R_Ankle', 'Spine3',
+                    'L_Foot', 'R_Foot', 'Neck', 'L_Collar', 'R_Collar', 'Head', 'L_Shoulder', 'R_Shoulder',
+                    'L_Elbow', 'R_Elbow', 'L_Wrist', 'R_Wrist')
+            top = sorted(((avg.get(f'sf_res24_j{k}', 0.0), k) for k in range(len(nm24))), reverse=True)[:3]
+            print(f'  res24: goc bu TB {avg["sf_res24_deg"]:.2f} do | top-3: '
+                  + ', '.join(f'{nm24[k]} {d:.2f}' for d, k in top)
+                  + f' | reg {avg["sf_res24_reg"]:.4f}'
+                  + (f' | mesh-ctx {avg["sf_align_mm0"]:.1f}->{avg["sf_align_mm"]:.1f} mm' if 'sf_align_mm' in avg else ''))
         if 'v9_j29_all' in avg or 'v9_gate_bce' in avg or 'v9_vis' in avg:      # H1a / H2 / H2b (2026-11-17)
             print('  H1/H2:'
                   + (f' J29 29 diem: loss {avg["v9_j29_all"]:.4f}, loi lop cuoi {avg["v9_j29_all_mm"]:.1f} mm, '
