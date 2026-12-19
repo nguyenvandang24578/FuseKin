@@ -860,7 +860,6 @@ class SMPL24ResHead(nn.Module):
         out['sf_res24_deg'] = deg
         out['sf_align_mm0'] = err0_mm                                                # mesh - ctx truoc res24
         out['sf_align_mm'] = err_mm                                                  # mesh - ctx sau res24
-        out['sf_pose_mocap_only'] = True                                             # smpl_pose cuoi chi tren mocap
         return out
 
 

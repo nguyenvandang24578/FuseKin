@@ -427,6 +427,7 @@ cfg.MODEL.sf_head_align_iters = 0
 cfg.MODEL.sf_head_res24 = False
 cfg.MODEL.sf_head_res24_layers = 2
 cfg.MODEL.sf_head_res24_vown_gate = False   # chi co tac dung khi sf_front_aux (sflean_v2)
+cfg.MODEL.sf_res24_pose_mocap_only = False  # True = chi tinh smpl_pose cuoi tren mocap; False = tinh ca 4 bo
 # [sflean_v2, 2026-12-18] FrontSurfHead tren N16 (v_own + d_front + p_part 15 lop) + DeformBoneReader (3 diem linh hoat
 #   doc than xuong, cong V_own, bang chung do sau mat truoc + la ban lat dau bao toan do dai xuong) + Bone InfoNCE proj.
 #   Tat ca mac dinh TAT (= giu nguyen 100% hanh vi va state_dict cua sflean / sflean_align2).

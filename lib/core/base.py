@@ -270,8 +270,8 @@ def _smpl_hard_losses(trainer, model_output, targets, meta, gt_fit_joint_cam, fi
         nll = (err_j.detach() * torch.exp(-log_sigma)[None] + log_sigma[None]) * vj
         sigma_nll = nll.sum() / vj.sum().clamp_min(1.0)
     fit_pose_valid = meta['fit_param_valid'].cuda() * is_valid_fit[:, None]
-    if model_output.get('sf_pose_mocap_only', False):
-        # [§127] dau ra res24 cuoi: smpl_pose chi tren mau mocap (bo nhan gia NeuralAnnot COCO / CrowdPose)
+    if bool(cfg.MODEL.get('sf_res24_pose_mocap_only', False)) and ('sf_res24_delta' in model_output):
+        # [§127] tuy chon: chi tinh smpl_pose dau ra res24 cuoi tren mau mocap (mac dinh False = ca 4 bo)
         fit_pose_valid = fit_pose_valid * meta['is_3D'].cuda().float().reshape(-1)[:, None]
     fit_shape_valid = is_valid_fit[:, None]
     if 'smpl_valid' in meta:
