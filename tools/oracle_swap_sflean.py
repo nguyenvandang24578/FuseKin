@@ -57,6 +57,8 @@ VARS = ('model', 'base', 'pose_gt', 'pose_body_gt', 'pose_root_gt', 'shape_gt', 
 def run_set(name, model, dev):
     sm = model.smpl_model
     layers = sm.human_model.layer                                                    # neutral / male / female
+    for _k in layers:                                                                # layer male/female mac dinh nam o CPU
+        layers[_k].to(dev)
     cfg.DATASET.pw3d_ocpc_test_only = (args.ocpc_mode == 'test') and name in ('3dpw-oc', '3dpw-pc')
     ds = get_test_dataset(name, None)
     reg = torch.as_tensor(ds.h36m_joint_regressor, dtype=torch.float32, device=dev)          # (17, 6890)
