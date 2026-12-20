@@ -616,31 +616,37 @@ def _sf_front_loss(trainer, model_output, targets, meta, cam_bbox, is_valid_fit)
 
 
 def _sf_bone_nce_loss(model_output, gt_pose_input, valid_joint):
-    """[sflean_v2] SupCon / Multi-Positive InfoNCE tren dac trung anh doc than xuong (sf_bone_nce, (B, 16, 128)):
+    """[sflean_v2] Ban vector hoa 100% tren GPU (khong for k / nonzero / item): SupCon / Multi-Positive InfoNCE
+    tren dac trung anh doc than xuong (sf_bone_nce, (B, 16, 128)):
       - Moi xuong k co |dz_GT| > sf_sign_min_dz tren mau mocap sach (khong bi mieng dan che):
         + Positive: mau khac trong batch co CUNG xuong k va CUNG dau sign(dz_GT).
         + Negative: mau trong batch co CUNG xuong k nhung NGUOC dau sign(dz_GT) + mau co xuong k bi dan che
-                    + pool dac trung o bi dan che tren N16 (sf_nce_grid16).
+                    + pool toi da 64 dac trung o bi dan che tren N16 (sf_nce_grid16).
       - Chi chay luc train (0 tham so / 0 FLOPs luc test). Tra (loss, stats)."""
     from models.img_lifter import H36M_BONES
     z_bone = F.normalize(model_output['sf_bone_nce'].float(), dim=-1)                   # (B, 16, 128)
+    B, K, D = z_bone.shape
     b_xy = model_output['sf_bone_xy'].float()                                           # (B, 16, 2)
     dev = z_bone.device
     occ_frac = model_output.get('sf_occ_frac16', None)
     z_occ_pool = None
+    pool_valid = None
     if occ_frac is not None:
         occ_f = occ_frac.to(dev).float()
         with torch.no_grad():
             occ_at_b = F.grid_sample(occ_f, b_xy[:, :, None, :], mode='bilinear',
                                      align_corners=False).squeeze(-1).squeeze(1)        # (B, 16)
-            occ_cells = (occ_f.reshape(-1) >= 0.5)
-        if bool(occ_cells.any()) and ('sf_nce_grid16' in model_output):
-            zg = model_output['sf_nce_grid16'].float().reshape(-1, z_bone.shape[-1])[occ_cells]
-            if zg.shape[0] > 64:
-                zg = zg[torch.randperm(zg.shape[0], device=dev)[:64]]
+            occ_flat = (occ_f.reshape(-1) >= 0.5)                                       # (B * 256,)
+        if 'sf_nce_grid16' in model_output:
+            m_pool = min(64, int(occ_flat.shape[0]))
+            with torch.no_grad():
+                scores = torch.rand(occ_flat.shape[0], device=dev) * occ_flat.float() - (~occ_flat).float()
+                top_idx = scores.topk(m_pool, dim=0).indices                            # (m_pool,)
+                pool_valid = occ_flat[top_idx]                                          # (m_pool,)
+            zg = model_output['sf_nce_grid16'].float().reshape(-1, D)[top_idx]          # (m_pool, D)
             z_occ_pool = F.normalize(zg, dim=-1)
     else:
-        occ_at_b = z_bone.new_zeros(z_bone.shape[:2])
+        occ_at_b = z_bone.new_zeros(B, K)
 
     pi = [p for p, _ in H36M_BONES]
     ci = [c for _, c in H36M_BONES]
@@ -649,62 +655,51 @@ def _sf_bone_nce_loss(model_output, gt_pose_input, valid_joint):
     thr = float(cfg.TRAIN.get('sf_sign_min_dz', 0.03))
     tau = float(cfg.TRAIN.get('sf_nce_tau', 0.10))
     vj = valid_joint.float()
-    clean_m = (vj[:, pi] * vj[:, ci] > 0.5) & (dzg.abs() > thr) & (occ_at_b < 0.25)
-    occ_m = (occ_at_b >= 0.5)
+    clean_k = ((vj[:, pi] * vj[:, ci] > 0.5) & (dzg.abs() > thr) & (occ_at_b < 0.25)).transpose(0, 1)   # (K, B)
+    occ_k = (occ_at_b >= 0.5).transpose(0, 1)                                           # (K, B)
+    sign_k = (dzg > 0).transpose(0, 1)                                                  # (K, B)
 
-    loss_list, gap_list = [], []
-    for k in range(len(H36M_BONES)):
-        idx_c = torch.nonzero(clean_m[:, k], as_tuple=False).flatten()
-        if idx_c.numel() < 2:
-            continue
-        zc = z_bone[idx_c, k]                                                           # (Nc, 128)
-        sc = (dzg[idx_c, k] > 0)                                                        # (Nc,)
-        nc = zc.shape[0]
-        extras = []
-        idx_o = torch.nonzero(occ_m[:, k], as_tuple=False).flatten()
-        if idx_o.numel() > 0:
-            extras.append(z_bone[idx_o, k])
-        if z_occ_pool is not None:
-            extras.append(z_occ_pool)
-        z_all = torch.cat([zc] + extras, dim=0) if extras else zc                       # (Na, 128)
-        na = z_all.shape[0]
-        m_ext = na - nc
+    z_k = z_bone.transpose(0, 1)                                                        # (K, B, D)
+    cos_bb = torch.bmm(z_k, z_k.transpose(1, 2))                                        # (K, B, B)
+    diag = torch.eye(B, dtype=torch.bool, device=dev)[None]                             # (1, B, B)
+    clean_i = clean_k[:, :, None]                                                       # (K, B, 1)
+    clean_j = clean_k[:, None, :]                                                       # (K, 1, B)
+    same_s = clean_i & clean_j & (sign_k[:, :, None] == sign_k[:, None, :]) & (~diag)
+    opp_s = clean_i & clean_j & (sign_k[:, :, None] != sign_k[:, None, :])
+    occ_j = clean_i & occ_k[:, None, :]
 
-        cos_mat = zc @ z_all.T                                                          # (Nc, Na)
-        logits = cos_mat / tau
-        diag = torch.eye(nc, dtype=torch.bool, device=dev)
-        same_s = (sc[:, None] == sc[None, :]) & (~diag)
-        opp_s = (sc[:, None] != sc[None, :])
-        if m_ext > 0:
-            ext_false = torch.zeros(nc, m_ext, dtype=torch.bool, device=dev)
-            ext_true = torch.ones(nc, m_ext, dtype=torch.bool, device=dev)
-            mask_pos = torch.cat([same_s, ext_false], dim=1)
-            mask_neg = torch.cat([opp_s, ext_true], dim=1)
-        else:
-            mask_pos = same_s
-            mask_neg = opp_s
-
-        val_a = mask_pos.any(dim=1) & mask_neg.any(dim=1)
-        if not bool(val_a.any()):
-            continue
-        lg = logits[val_a]
-        mp = mask_pos[val_a]
-        mn = mask_neg[val_a]
-        md = mp | mn
-        log_den = torch.logsumexp(lg.masked_fill(~md, -1e9), dim=1, keepdim=True)
-        lk = -((lg - log_den) * mp.float()).sum(dim=1) / mp.float().sum(dim=1).clamp_min(1.0)
-        loss_list.append(lk.mean())
-        with torch.no_grad():
-            cm_v = cos_mat[val_a]
-            gap_list.append(float((cm_v[mp].mean() - cm_v[mn].mean()).item()))
-
-    if not loss_list:
-        loss = z_bone.sum() * 0.0
-        gap = 0.0
+    if z_occ_pool is not None:
+        m_ext = z_occ_pool.shape[0]
+        cos_ext = torch.einsum('kbd,md->kbm', z_k, z_occ_pool)                          # (K, B, m_ext)
+        cos_all = torch.cat([cos_bb, cos_ext], dim=-1)                                  # (K, B, B + m_ext)
+        ext_f = torch.zeros(K, B, m_ext, dtype=torch.bool, device=dev)
+        ext_t = clean_i & pool_valid[None, None, :]
+        mask_pos = torch.cat([same_s, ext_f], dim=-1)
+        mask_neg = torch.cat([opp_s | occ_j, ext_t], dim=-1)
     else:
-        loss = torch.stack(loss_list).mean()
-        gap = float(sum(gap_list) / len(gap_list))
-    return loss, {'sf_nce': float(loss.detach().item()), 'sf_nce_gap': gap}
+        cos_all = cos_bb
+        mask_pos = same_s
+        mask_neg = opp_s | occ_j
+
+    val_a = clean_k & mask_pos.any(dim=-1) & mask_neg.any(dim=-1)                       # (K, B)
+    md = mask_pos | mask_neg
+    lg = cos_all / tau
+    log_den = torch.logsumexp(lg.masked_fill(~md, -1e9), dim=-1, keepdim=True)
+    mp_f = mask_pos.float()
+    lk = -((lg - log_den) * mp_f).sum(dim=-1) / mp_f.sum(dim=-1).clamp_min(1.0)         # (K, B)
+    va_f = val_a.float()
+    cnt_k = va_f.sum(dim=-1)                                                            # (K,)
+    has_k = (cnt_k > 0)
+    loss_k = (lk * va_f).sum(dim=-1) / cnt_k.clamp_min(1.0)                             # (K,)
+    loss = (loss_k * has_k.float()).sum() / has_k.float().sum().clamp_min(1.0)
+
+    with torch.no_grad():
+        mp_v = (mask_pos & val_a[:, :, None]).float()
+        mn_v = (mask_neg & val_a[:, :, None]).float()
+        pos_mean = (cos_all * mp_v).sum(dim=(1, 2)) / mp_v.sum(dim=(1, 2)).clamp_min(1.0)
+        neg_mean = (cos_all * mn_v).sum(dim=(1, 2)) / mn_v.sum(dim=(1, 2)).clamp_min(1.0)
+        gap = ((pos_mean - neg_mean) * has_k.float()).sum() / has_k.float().sum().clamp_min(1.0)
+    return loss, {'sf_nce': float(loss.detach().item()), 'sf_nce_gap': float(gap.item())}
 
 
 def _v9_gate_loss(model_output, gt_pose_input, valid_joint):

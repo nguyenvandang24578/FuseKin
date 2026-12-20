@@ -914,52 +914,64 @@ def _lift_depth_noise_all(P, flag, prob_h36m, prob_other, bone_p, tilt_std, rot_
 
 
 def _batch_occ_paste(image, p2, m, prob):
-    """[sflean_v2] Dan mieng anh che khuat tu mau ke tiep trong batch len anh vao backbone Student (sau khi lifter da
-    chay tren anh sach). Tra (img_occ, m_occ, occ_frac16 (B, 1, 16, 16)) trong do occ_frac16 la ti le dien tich o 16x16
-    bi mieng dan de len (luon tra tensor cung shape de DataParallel gather dong nhat)."""
+    """[sflean_v2] Ban vector hoa 100% tren GPU (khong .cpu() / .item() / nonzero): dan mieng anh che khuat tu
+    mau ke tiep trong batch len anh vao backbone Student (sau khi lifter da chay tren anh sach).
+    Tra (img_occ, m_occ, occ_frac16 (B, 1, 16, 16))."""
     B, _, H, W = image.shape
     dev = image.device
-    occ_px = image.new_zeros(B, 1, H, W)
     if B < 2 or float(prob) <= 0.0:
         return image, m, image.new_zeros(B, 1, 16, 16)
-    rnd = torch.rand(B, 8, device=dev).cpu().tolist()
-    img_out = image.clone()
-    m_out = m.clone()
-    xy_cpu = p2[..., :2].detach().float().cpu()
-    m_cpu = (m[..., 0].detach().float().cpu() > 0)
-    any_pasted = False
-    for b in range(B):
-        if rnd[b][0] >= float(prob):
-            continue
-        any_pasted = True
-        bh = max(16, int((0.20 + 0.24 * rnd[b][1]) * H))
-        bw = max(16, int((0.20 + 0.24 * rnd[b][2]) * W))
-        val_j = torch.nonzero(m_cpu[b] & (xy_cpu[b, :, 0].abs() < 0.85) & (xy_cpu[b, :, 1].abs() < 0.85),
-                              as_tuple=False).flatten()
-        if val_j.numel() > 0:
-            pick = int(val_j[min(int(rnd[b][3] * val_j.numel()), val_j.numel() - 1)].item())
-            cx = (float(xy_cpu[b, pick, 0].item()) + 1.0) * 0.5 * W + (rnd[b][4] * 2.0 - 1.0) * 16.0
-            cy = (float(xy_cpu[b, pick, 1].item()) + 1.0) * 0.5 * H + (rnd[b][5] * 2.0 - 1.0) * 16.0
-        else:
-            cx = 0.5 * W + (rnd[b][4] * 2.0 - 1.0) * 24.0
-            cy = 0.5 * H + (rnd[b][5] * 2.0 - 1.0) * 24.0
-        x1 = max(0, min(W - bw, int(cx - 0.5 * bw)))
-        y1 = max(0, min(H - bh, int(cy - 0.5 * bh)))
-        src_b = (b + 1) % B
-        sx1 = max(0, min(W - bw, int(0.5 * (W - bw) + (rnd[b][6] * 2.0 - 1.0) * 24.0)))
-        sy1 = max(0, min(H - bh, int(0.5 * (H - bh) + (rnd[b][7] * 2.0 - 1.0) * 24.0)))
-        img_out[b, :, y1:y1 + bh, x1:x1 + bw] = image[src_b, :, sy1:sy1 + bh, sx1:sx1 + bw]
-        occ_px[b, 0, y1:y1 + bh, x1:x1 + bw] = 1.0
-        if rnd[b][3] < 0.7:
-            nx1, nx2 = (x1 + 4.0) / W * 2.0 - 1.0, (x1 + bw - 4.0) / W * 2.0 - 1.0
-            ny1, ny2 = (y1 + 4.0) / H * 2.0 - 1.0, (y1 + bh - 4.0) / H * 2.0 - 1.0
-            in_box = ((p2[b, :, 0] > nx1) & (p2[b, :, 0] < nx2)
-                      & (p2[b, :, 1] > ny1) & (p2[b, :, 1] < ny2))
-            if int(((m_out[b, :, 0] > 0) & (~in_box)).sum().item()) >= 4:
-                m_out[b, in_box, 0] = 0.0
-    if not any_pasted:
-        return image, m, image.new_zeros(B, 1, 16, 16)
-    occ_frac16 = F.avg_pool2d(occ_px, kernel_size=H // 16, stride=W // 16)
+
+    # Chon mau bi dan + kich thuoc hop ngau nhien [0.20..0.44] * (H, W)
+    active = (torch.rand(B, device=dev) < float(prob))
+    bh = (0.20 + 0.24 * torch.rand(B, device=dev)) * float(H)
+    bw = (0.20 + 0.24 * torch.rand(B, device=dev)) * float(W)
+    bh = bh.clamp_min(16.0)
+    bw = bw.clamp_min(16.0)
+
+    # Chon ngau nhien 1 khop hop le trong crop lam tam hop dan (fallback: tam crop)
+    xy = p2[..., :2].detach().float()                                                   # (B, 17, 2)
+    j_ok = (m[..., 0].detach().float() > 0) & (xy[..., 0].abs() < 0.85) & (xy[..., 1].abs() < 0.85)
+    has_ok = j_ok.any(dim=1)                                                            # (B,)
+    j_score = torch.rand(B, xy.shape[1], device=dev) * j_ok.float() - (~j_ok).float()
+    pick_j = j_score.argmax(dim=1)                                                      # (B,)
+    ar_b = torch.arange(B, device=dev)
+    px = (xy[ar_b, pick_j, 0] + 1.0) * 0.5 * float(W) + (torch.rand(B, device=dev) * 2.0 - 1.0) * 16.0
+    py = (xy[ar_b, pick_j, 1] + 1.0) * 0.5 * float(H) + (torch.rand(B, device=dev) * 2.0 - 1.0) * 16.0
+    fb_x = 0.5 * float(W) + (torch.rand(B, device=dev) * 2.0 - 1.0) * 24.0
+    fb_y = 0.5 * float(H) + (torch.rand(B, device=dev) * 2.0 - 1.0) * 24.0
+    cx = torch.where(has_ok, px, fb_x)
+    cy = torch.where(has_ok, py, fb_y)
+
+    x1 = (cx - 0.5 * bw).clamp(0.0, float(W) - 16.0)
+    y1 = (cy - 0.5 * bh).clamp(0.0, float(H) - 16.0)
+    x2 = (x1 + bw).clamp_max(float(W))
+    y2 = (y1 + bh).clamp_max(float(H))
+
+    # Tao mask chu nhat song song tren GPU (B, 1, H, W)
+    gy = torch.arange(H, device=dev, dtype=torch.float32).reshape(1, H, 1)
+    gx = torch.arange(W, device=dev, dtype=torch.float32).reshape(1, 1, W)
+    box_m = ((gx >= x1[:, None, None]) & (gx < x2[:, None, None])
+             & (gy >= y1[:, None, None]) & (gy < y2[:, None, None])
+             & active[:, None, None]).unsqueeze(1).to(image.dtype)                      # (B, 1, H, W)
+
+    # Nguon anh vat che: mau ke tiep trong batch (da dung torch.roll tren GPU)
+    img_src = torch.roll(image, shifts=-1, dims=0)
+    img_out = image * (1.0 - box_m) + img_src * box_m
+
+    # An heatmap cua khop nam sau trong hop dan (+4px margin) voi xac suat 0.7 neu con >= 4 khop ngoai hop
+    nx1 = (x1 + 4.0) / float(W) * 2.0 - 1.0
+    nx2 = (x2 - 4.0) / float(W) * 2.0 - 1.0
+    ny1 = (y1 + 4.0) / float(H) * 2.0 - 1.0
+    ny2 = (y2 - 4.0) / float(H) * 2.0 - 1.0
+    in_box = ((xy[..., 0] > nx1[:, None]) & (xy[..., 0] < nx2[:, None])
+              & (xy[..., 1] > ny1[:, None]) & (xy[..., 1] < ny2[:, None]))
+    hide_sample = active & (torch.rand(B, device=dev) < 0.7)
+    n_out = ((m[..., 0] > 0) & (~in_box)).sum(dim=1)
+    drop_m = in_box & (hide_sample & (n_out >= 4))[:, None]
+    m_out = m * (~drop_m[..., None]).to(m.dtype)
+
+    occ_frac16 = F.avg_pool2d(box_m.float(), kernel_size=H // 16, stride=W // 16)
     return img_out, m_out, occ_frac16
 
 
