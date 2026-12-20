@@ -5,6 +5,7 @@ Huan luyen / danh gia Teacher va Student FuseKin.
   - Tester: danh gia dataset.evaluate tren cfg.DATASET.test_list.
 Loss mesh va loss chieu 2D dung quy uoc khop H36M-17 hoi quy tu mesh, giong GT va dataset.evaluate.
 """
+import os
 import pickle
 from collections import Counter
 
@@ -615,6 +616,58 @@ def _sf_front_loss(trainer, model_output, targets, meta, cam_bbox, is_valid_fit)
     return loss, stats
 
 
+def _init_dino_teacher(trainer, n16_ch):
+    """[sflean_dinov3] Nap lazy DINOv3 ViT-S/16 dong bang + projector Conv1x1 ngoai SFNet."""
+    if trainer.dino_teacher is not None:
+        return
+    repo = str(cfg.TRAIN.get('sf_dino_repo', 'dinov3'))
+    ckpt = str(cfg.TRAIN.get('sf_dino_ckpt', ''))
+    dino_dim = int(cfg.TRAIN.get('sf_dino_dim', 384))
+    assert ckpt and os.path.isfile(ckpt), f'[sflean_dinov3] khong thay weights: {ckpt}'
+    import sys as _sys
+    repo_abs = os.path.abspath(repo)
+    if repo_abs not in _sys.path:
+        _sys.path.insert(0, repo_abs)
+    from dinov3.hub.backbones import dinov3_vits16
+    teacher = dinov3_vits16(pretrained=True, weights=ckpt).cuda().eval()
+    for p in teacher.parameters():
+        p.requires_grad_(False)
+    proj = torch.nn.Conv2d(n16_ch, dino_dim, kernel_size=1).cuda()
+    trainer.dino_teacher = teacher
+    trainer.dino_proj = proj
+    trainer.optimizer.add_param_group({
+        'params': trainer.dino_proj.parameters(),
+        'lr': trainer.optimizer.param_groups[0]['lr'],
+        'weight_decay': float(cfg.TRAIN.get('weight_decay', 1e-4)),
+    })
+    print(f'===> [sflean_dinov3] DINOv3 ViT-S/16 dong bang tu {ckpt} | proj {n16_ch}->{dino_dim} (chi train)')
+
+
+def _sf_dino_kd_loss(trainer, model_output, input_image):
+    """[sflean_dinov3] Cosine KD giua N16 (B,256,16,16) qua Conv1x1 va patch token DINOv3 anh sach (B,384,16,16)."""
+    n16 = model_output['sf_n16']                                     # (B, C_s, H, W), voi 256x256 -> H=W=16
+    _init_dino_teacher(trainer, int(n16.shape[1]))
+    B, _, H, W = n16.shape
+    mean = input_image.new_tensor([0.485, 0.456, 0.406])[None, :, None, None]
+    std = input_image.new_tensor([0.229, 0.224, 0.225])[None, :, None, None]
+    x = (input_image.float() - mean) / std
+    with torch.no_grad():
+        with torch.cuda.amp.autocast(enabled=True, dtype=torch.float16):
+            feats = trainer.dino_teacher.forward_features(x)
+        tok = feats['x_norm_patchtokens'].float()                    # (B, H*W, C_t)
+        assert tok.shape[1] == H * W, f'[sflean_dinov3] so patch {tok.shape[1]} != {H}x{W}'
+        t_map = tok.transpose(1, 2).reshape(B, -1, H, W)             # (B, C_t, H, W)
+    s_map = trainer.dino_proj(n16.float())                           # (B, C_t, H, W)
+    dist = 1.0 - F.cosine_similarity(s_map, t_map, dim=1)            # (B, H, W) trong [0, 2]
+    if bool(cfg.TRAIN.get('sf_dino_mask_occ', False)) and 'sf_occ_frac16' in model_output:
+        occ = model_output['sf_occ_frac16'].squeeze(1).float()       # (B, H, W)
+        w = (occ < 0.05).float()
+        loss = (dist * w).sum() / w.sum().clamp_min(1.0)
+    else:
+        loss = dist.mean()
+    return loss, {'sf_dino_kd': float(loss.detach().item())}
+
+
 def _sf_bone_nce_loss(model_output, gt_pose_input, valid_joint):
     """[sflean_v2] Ban vector hoa 100% tren GPU (khong for k / nonzero / item): SupCon / Multi-Positive InfoNCE
     tren dac trung anh doc than xuong (sf_bone_nce, (B, 16, 128)):
@@ -1223,6 +1276,8 @@ class Student_Trainer:
             if self.w_joint <= 0:
                 raise ValueError('kd_joint_relation can kd_w_joint > 0')
         self.feat_projector = None   # tao luc batch dau tien (biet so kenh); train.py tu luu 'projector_state_dict'
+        self.dino_teacher = None     # [sflean_dinov3] nap lazy o batch dau khi TRAIN.sf_dino_w > 0
+        self.dino_proj = None
         if self.use_kd:
             print(f'===> KD feat | dist={self.kd_feat_dist} | lambda={self.kd_lambda} | hard_w={self.kd_hard_w} | '
                   f'w_proj={self.w_proj} w_joint={self.w_joint} w_global={self.w_global}')
@@ -1527,6 +1582,12 @@ class Student_Trainer:
                 nce_loss, nce_stats = _sf_bone_nce_loss(model_output, gt_pose_input, valid_joint)
                 loss = loss + nce_w * nce_loss
                 sf_stats.update(nce_stats)
+            # [sflean_dinov3] KD cosine tu DINOv3 ViT-S/16 dong bang vao N16 (chi luc train)
+            dino_w = float(cfg.TRAIN.get('sf_dino_w', 0.0))
+            if dino_w > 0.0 and 'sf_n16' in model_output:
+                dino_loss, dino_stats = _sf_dino_kd_loss(self, model_output, input_image)
+                loss = loss + dino_w * dino_loss
+                sf_stats.update(dino_stats)
             # [V11.2] Loss tu nhat quan khung xuong - mesh (J_h36m @ Mesh vs ctx_3d.detach()) & dieu hoa phan du 6D
             v11_stats = {}
             cons_w = float(cfg.MODEL.get('v11_consist_w', 0.0))
@@ -1683,7 +1744,8 @@ class Student_Trainer:
                  if 'sf_align_mm' in avg else '')
               + (f' | front: {avg["sf_front"]:.3f} (v {avg["sf_vown_acc"]:.3f}, d {avg["sf_dfront_mm"]:.1f}mm, '
                  f'p {avg["sf_part_acc"]:.3f})' if 'sf_front' in avg else '')
-              + (f' | nce: {avg["sf_nce"]:.3f} (gap {avg["sf_nce_gap"]:+.3f})' if 'sf_nce' in avg else ''))
+              + (f' | nce: {avg["sf_nce"]:.3f} (gap {avg["sf_nce_gap"]:+.3f})' if 'sf_nce' in avg else '')
+              + (f' | dino_kd: {avg["sf_dino_kd"]:.4f}' if 'sf_dino_kd' in avg else ''))
         if 'sf_res24_deg' in avg:                                                    # [§127]
             nm24 = ('Pelvis', 'L_Hip', 'R_Hip', 'Spine1', 'L_Knee', 'R_Knee', 'Spine2', 'L_Ankle', 'R_Ankle', 'Spine3',
                     'L_Foot', 'R_Foot', 'Neck', 'L_Collar', 'R_Collar', 'Head', 'L_Shoulder', 'R_Shoulder',

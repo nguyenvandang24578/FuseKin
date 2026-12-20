@@ -1086,6 +1086,7 @@ class SFHead(nn.Module):
         result['sf_sign_logits'] = torch.stack(sign_logits, dim=1)                   # (B, L, 16) [SF-lean]
         result['sf_sign_bz'] = torch.stack(sign_bz, dim=1)                           # (B, L, 16) dz xuong dau vao tang
         if is_train:
+            result['sf_n16'] = f16_feat                                              # [sflean_dinov3] dau ra N16 sau CCFF
             if self.front_aux:
                 result['sf_front_vown'] = front_vown
                 result['sf_front_depth'] = front_depth

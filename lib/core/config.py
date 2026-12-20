@@ -628,6 +628,12 @@ cfg.TRAIN.sf_occ_paste_prob = 0.0
 cfg.TRAIN.sf_front_w = 0.0
 cfg.TRAIN.sf_nce_w = 0.0
 cfg.TRAIN.sf_nce_tau = 0.10
+# [sflean_dinov3, 2026-12-20] KD dac trung DINOv3 dong bang vao N16 (chi luc train, 0 chi phi luc test).
+cfg.TRAIN.sf_dino_w = 0.0
+cfg.TRAIN.sf_dino_ckpt = ''
+cfg.TRAIN.sf_dino_repo = 'dinov3'
+cfg.TRAIN.sf_dino_dim = 384
+cfg.TRAIN.sf_dino_mask_occ = False
 cfg.TRAIN.print_freq = 20
 cfg.TRAIN.batch_size = 32
 cfg.TRAIN.shuffle = True
