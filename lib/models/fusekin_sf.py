@@ -878,7 +878,8 @@ class SFHead(nn.Module):
                  drop3d_sample=0.2, drop3d_joint=0.1, rr_corrupt_prob=0.3, n_gcn=2,
                  gcn_mode='plain', layer_rr=False, dist_bias=False, smpl_in_fusion=True, head_g=False, n_fix=0,
                  ccff=False, ccff_n32_layer=2, ccff_csp_n=2, align_iters=0,
-                 front_aux=False, deform_bone=False, nce_proj=False, res24_layers=0, res24_vown_gate=False):
+                 front_aux=False, deform_bone=False, nce_proj=False, res24_layers=0, res24_vown_gate=False,
+                 head_last_only=False):
         super().__init__()
         self.dim = int(dim)
         self.head_g = bool(head_g)
@@ -889,6 +890,7 @@ class SFHead(nn.Module):
         self.front_aux = bool(front_aux)
         self.deform_bone = bool(deform_bone)
         self.nce_proj = bool(nce_proj)
+        self.head_last_only = bool(head_last_only)
 
         self.img_proj = nn.Conv2d(img_ch, dim, 1)
         self.img_enc = nn.ModuleList([EncLayer(dim) for _ in range(int(n_enc))])
@@ -1038,21 +1040,21 @@ class SFHead(nn.Module):
             xy, wp_feat = self.project(j3d, ref_xy, w_ref)
             rp_xys.append(xy)
             last = (i == self.n_dec - 1)
-            if last or is_train:
-                # GD 3: head 1 lan o tang cuoi; luc train ap phu (chung trong so) o tang giua chi de tinh loss
+            if last or (is_train and not self.head_last_only):
+                # GD 3: head 1 lan o tang cuoi; luc train (khi khong bat head_last_only) ap phu o tang giua de tinh loss
                 qpos_2d_new = sine_pos_pts(xy, D, h, w).to(joint_tok.dtype)
                 if last and self.res24 is not None:
                     # [§127] nhip 0 PhysOrderHead (vao refine_history nuoi joint_tok) -> 24 query sua phan du 6D
                     p_0 = self.head(smpl_tok, smpl_pos, joint_tok, qpos_2d_new, body_tok, j3d, mem2d, mpos2d,
                                     wp_feat, cam_r, cam_c)
-                    if is_train:
+                    if is_train and not self.head_last_only:
                         hist_params.append(p_0)
                     res_out = self.res24(self, p_0, joint_tok, j3d, mem2d, mpos2d, f16_feat, wp_feat, (h, w),
                                          is_train, cam_bbox, front_vown=front_vown)
                 elif last and self.head.align_iters > 0:
                     p_0, vz_h = self.head(smpl_tok, smpl_pos, joint_tok, qpos_2d_new, body_tok, j3d, mem2d, mpos2d,
                                           wp_feat, cam_r, cam_c, return_vz_h=True)
-                    if is_train:
+                    if is_train and not self.head_last_only:
                         hist_params.append(p_0)                                      # giu giam sat nhip 0 nuoi joint_tok
                     r_al, z_al, align_mm0 = self.head.align(p_0[0], p_0[1], p_0[2], vz_h, j3d, self.human_model_layer)
                     params = (r_al, z_al, p_0[2], p_0[3])
@@ -1186,6 +1188,7 @@ class SFNet(nn.Module):
             res24_layers=(int(cfg.MODEL.get('sf_head_res24_layers', 2))
                           if bool(cfg.MODEL.get('sf_head_res24', False)) else 0),        # [§127]
             res24_vown_gate=bool(cfg.MODEL.get('sf_head_res24_vown_gate', False)),
+            head_last_only=bool(cfg.MODEL.get('sf_head_last_only', False)),              # [§132]
         )
         self.ccff = bool(cfg.MODEL.get('sf_ccff', False))                           # [§113] V11Net.forward doc co nay
         n_par = sum(p.numel() for p in self.smpl_model.parameters() if p.requires_grad) / 1e6
@@ -1195,6 +1198,7 @@ class SFNet(nn.Module):
               f'no_smpl_fusion {cfg.MODEL.get("sf_no_smpl_fusion", False)} | '
               f'head_g {cfg.MODEL.get("sf_head_g", False)}/{cfg.MODEL.get("sf2_fix_iters", 0)} | '
               f'align_iters {cfg.MODEL.get("sf_head_align_iters", 0)} | '
+              f'last_only {cfg.MODEL.get("sf_head_last_only", False)} | '
               f'res24 {cfg.MODEL.get("sf_head_res24", False)}/{cfg.MODEL.get("sf_head_res24_layers", 2)}'
               f'/vown {cfg.MODEL.get("sf_head_res24_vown_gate", False)} | '
               f'front_aux {cfg.MODEL.get("sf_front_aux", False)} | deform_bone {cfg.MODEL.get("sf_deform_bone", False)} | '

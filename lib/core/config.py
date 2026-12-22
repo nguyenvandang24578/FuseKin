@@ -434,6 +434,10 @@ cfg.MODEL.sf_res24_pose_mocap_only = False  # True = chi tinh smpl_pose cuoi tre
 cfg.MODEL.sf_front_aux = False
 cfg.MODEL.sf_deform_bone = False
 cfg.MODEL.sf_nce_proj = False
+# [§132 sf_head_last_only] (2026-12-23, nguoi dung duyet) Chi chay PhysOrderHead va giai ma VPoser + SMPL 1 lan o tang
+#   cuoi L3 luc train (refine_history rong = don 100% SMPL loss vao tang cuoi giong JOTR L=1, cat 3/4 so lan goi SMPL).
+#   Mac dinh TAT (= giu nguyen 100% hanh vi va state_dict cua sflean / sflean_v2).
+cfg.MODEL.sf_head_last_only = False
 cfg.MODEL.v11_dim = 256
 cfg.MODEL.v11_enc_layers = 3
 cfg.MODEL.v11_dec_layers = 4
