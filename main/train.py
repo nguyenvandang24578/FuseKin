@@ -87,43 +87,48 @@ for epoch in range(cfg.TRAIN.begin_epoch, cfg.TRAIN.end_epoch + 1):
     trainer.train(epoch)
     trainer.lr_scheduler.step()
 
-    test_results = tester.test(epoch, current_model=trainer.model)
+    with trainer.ema_scope() as raw_train_sd:
+        test_results = tester.test(epoch, current_model=trainer.model)
 
-    if len(trainer.error_history['joint']) > 0:
-        is_best = tester.joint_error < min(trainer.error_history['joint']) or tester.surface_error < min(trainer.error_history['surface'])
-    else:
-        is_best = True
+        if len(trainer.error_history['joint']) > 0:
+            is_best = tester.joint_error < min(trainer.error_history['joint']) or tester.surface_error < min(trainer.error_history['surface'])
+        else:
+            is_best = True
 
-    trainer.error_history['surface'].append(tester.surface_error)
-    trainer.error_history['joint'].append(tester.joint_error)
+        trainer.error_history['surface'].append(tester.surface_error)
+        trainer.error_history['joint'].append(tester.joint_error)
 
-    ckpt = {
-        'epoch': epoch,
-        'model_state_dict': check_data_pararell(trainer.model.state_dict()),  # 
-        'optim_state_dict': trainer.optimizer.state_dict(),
-        'scheduler_state_dict': trainer.lr_scheduler.state_dict(),
-        'train_log': trainer.loss_history,
-        'test_log': trainer.error_history
-    }
-    _save_net = trainer.model.module if hasattr(trainer.model, 'module') else trainer.model
-    if getattr(_save_net, 'diff_spread_gate', False):
-        _save_gate = _save_net.smpl_model.fusion.cfcer.blocks[0].image_gate
-        ckpt['spread_gate_config'] = {'zero_std': _save_gate.zero_spread, 'hidden': _save_gate.net[0].out_features}
-    if hasattr(trainer, 'awl'):
-        ckpt['awl_state_dict'] = trainer.awl.state_dict()
-    if getattr(trainer, 'feat_projector', None) is not None:   # None khi khong dung KD (student_use_kd: False)
-        ckpt['projector_state_dict'] = trainer.feat_projector.state_dict()
-    # Best rieng tung tap (TEST.save_best_per_set): chi luu trong so mo hinh (khong optimizer) -> nhe
-    if cfg.TEST.get('save_best_per_set', False) and test_results:
-        per_set = trainer.error_history.setdefault('per_set', {})
-        for set_name, m in test_results.items():
-            hist = per_set.setdefault(set_name, [])
-            if not hist or m['mpjpe'] < min(hist):
-                light = {k: v for k, v in ckpt.items() if k not in ('optim_state_dict', 'scheduler_state_dict')}
-                torch.save(light, os.path.join(cfg.checkpoint_dir, f'best_{set_name}.pth.tar'))
-                print(f'  -> best_{set_name}.pth.tar (epoch {epoch}, MPJPE {m["mpjpe"]:.2f})')
-            hist.append(m['mpjpe'])
-    save_checkpoint(ckpt, epoch, is_best)   # sau khoi per-set -> test_log trong last.pth.tar co du lich su per_set (resume)
+        ckpt = {
+            'epoch': epoch,
+            'model_state_dict': check_data_pararell(trainer.model.state_dict()),
+            'optim_state_dict': trainer.optimizer.state_dict(),
+            'scheduler_state_dict': trainer.lr_scheduler.state_dict(),
+            'train_log': trainer.loss_history,
+            'test_log': trainer.error_history
+        }
+        if raw_train_sd is not None:
+            ckpt['ema_step'] = int(getattr(trainer, 'ema_step', 0))
+            ckpt['raw_train_state_dict'] = {k: v.cpu() for k, v in raw_train_sd.items()}
+        _save_net = trainer.model.module if hasattr(trainer.model, 'module') else trainer.model
+        if getattr(_save_net, 'diff_spread_gate', False):
+            _save_gate = _save_net.smpl_model.fusion.cfcer.blocks[0].image_gate
+            ckpt['spread_gate_config'] = {'zero_std': _save_gate.zero_spread, 'hidden': _save_gate.net[0].out_features}
+        if hasattr(trainer, 'awl'):
+            ckpt['awl_state_dict'] = trainer.awl.state_dict()
+        if getattr(trainer, 'feat_projector', None) is not None:   # None khi khong dung KD (student_use_kd: False)
+            ckpt['projector_state_dict'] = trainer.feat_projector.state_dict()
+        # Best rieng tung tap (TEST.save_best_per_set): chi luu trong so mo hinh (khong optimizer) -> nhe
+        if cfg.TEST.get('save_best_per_set', False) and test_results:
+            per_set = trainer.error_history.setdefault('per_set', {})
+            for set_name, m in test_results.items():
+                hist = per_set.setdefault(set_name, [])
+                if not hist or m['mpjpe'] < min(hist):
+                    light = {k: v for k, v in ckpt.items()
+                             if k not in ('optim_state_dict', 'scheduler_state_dict', 'raw_train_state_dict')}
+                    torch.save(light, os.path.join(cfg.checkpoint_dir, f'best_{set_name}.pth.tar'))
+                    print(f'  -> best_{set_name}.pth.tar (epoch {epoch}, MPJPE {m["mpjpe"]:.2f})')
+                hist.append(m['mpjpe'])
+        save_checkpoint(ckpt, epoch, is_best)   # luu xong trong ema_scope de model_state_dict giu dung trong so EMA
 
 print('Training Finished! All logs were saved in ', cfg.checkpoint_dir)
 

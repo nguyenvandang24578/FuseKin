@@ -438,6 +438,12 @@ cfg.MODEL.sf_nce_proj = False
 #   cuoi L3 luc train (refine_history rong = don 100% SMPL loss vao tang cuoi giong JOTR L=1, cat 3/4 so lan goi SMPL).
 #   Mac dinh TAT (= giu nguyen 100% hanh vi va state_dict cua sflean / sflean_v2).
 cfg.MODEL.sf_head_last_only = False
+# [§133 sflean_v3] (2026-12-24, nguoi dung duyet)
+#   - sf_jnce_proj: projector 128 chieu tren N16 cho Joint-Identity & Occluder InfoNCE (chi chay luc train, 0 FLOPs test).
+#   - sf_head_v3  : PhysOrderHead ma hoa (j3d_c, bdir) theo 5 chuoi chi giai phau khop 1-1 voi body_tok (B, 5, D)
+#                   + 1 lop EncLayer lien chuoi + dua bu tia nhin crop cam_r vao truy van pose_read va vz_h.
+cfg.MODEL.sf_jnce_proj = False
+cfg.MODEL.sf_head_v3 = False
 cfg.MODEL.v11_dim = 256
 cfg.MODEL.v11_enc_layers = 3
 cfg.MODEL.v11_dec_layers = 4
@@ -632,6 +638,10 @@ cfg.TRAIN.sf_occ_paste_prob = 0.0
 cfg.TRAIN.sf_front_w = 0.0
 cfg.TRAIN.sf_nce_w = 0.0
 cfg.TRAIN.sf_nce_tau = 0.10
+# [§133 sflean_v3, 2026-12-24] Joint-Identity & Occluder InfoNCE tren N16 (ca 4 bo train) + EMA trong so cho Student.
+cfg.TRAIN.sf_jnce_w = 0.0
+cfg.TRAIN.sf_jnce_tau = 0.10
+cfg.TRAIN.ema_decay = 0.0
 # [sflean_dinov3, 2026-12-20] KD dac trung DINOv3 dong bang vao N16 (chi luc train, 0 chi phi luc test).
 cfg.TRAIN.sf_dino_w = 0.0
 cfg.TRAIN.sf_dino_ckpt = ''

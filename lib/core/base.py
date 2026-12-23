@@ -5,6 +5,7 @@ Huan luyen / danh gia Teacher va Student FuseKin.
   - Tester: danh gia dataset.evaluate tren cfg.DATASET.test_list.
 Loss mesh va loss chieu 2D dung quy uoc khop H36M-17 hoi quy tu mesh, giong GT va dataset.evaluate.
 """
+import contextlib
 import os
 import pickle
 from collections import Counter
@@ -112,6 +113,16 @@ def _restore_resume_state(trainer, student=False):
     if 'awl_state_dict' in ck:
         trainer.awl.load_state_dict(ck['awl_state_dict'])
         print('===> [resume] da nap AWL')
+    if student and getattr(trainer, 'ema_params', None) is not None:
+        trainer.ema_step = int(ck.get('ema_step', 0))
+        raw_sd = ck.get('raw_train_state_dict', None)
+        if raw_sd is not None:
+            raw_net = trainer.model.module if hasattr(trainer.model, 'module') else trainer.model
+            with torch.no_grad():
+                for k, p in raw_net.named_parameters():
+                    if p.requires_grad and k in raw_sd:
+                        p.data.copy_(raw_sd[k].to(device=p.device, dtype=p.dtype))
+            print(f'===> [resume] da khoi phuc trong so train tho va EMA (ema_step={trainer.ema_step})')
     if student and ck.get('projector_state_dict'):
         psd = ck['projector_state_dict']
         keys = [k for k in ('proj', 'joint', 'global', 'res') if f'{k}.1.weight' in psd]   # giu dung thu tu luc tao
@@ -755,6 +766,115 @@ def _sf_bone_nce_loss(model_output, gt_pose_input, valid_joint):
     return loss, {'sf_nce': float(loss.detach().item()), 'sf_nce_gap': float(gap.item())}
 
 
+def _sf_joint_nce_loss(model_output, targets, meta):
+    """[§133 sflean_v3] Joint-Identity & Occluder Multi-Positive InfoNCE vector hoa 100% tren GPU (ca 4 bo train):
+      - Lay mau sf_jnce_map16 (B, 128, 16, 16) tai khop 2D GT sach (orig_joint_img tren mocap, hand17_img tren COCO/Crowd).
+      - Moi khop sach (b, j) khong bi mieng dan occ_paste che (va V_own > 0.35 tren mau 2D tu nhien):
+        + Positive: khop cung loai j sach tren cac mau khac trong batch.
+        + Negative: 16 loai khop khac j' != j (bo cap cung anh nam sat < 0.18 de khong day cung 1 o N16)
+                    + cac khop bi dan che occ_paste + toi da 64 o N16 bi dan vat che (occ_frac16 >= 0.5).
+      - Chi chay luc train (0 tham so / 0 FLOPs luc test). Tra (loss, stats)."""
+    jmap = model_output['sf_jnce_map16'].float()                                        # (B, 128, 16, 16)
+    B, D, _, _ = jmap.shape
+    dev = jmap.device
+    with torch.no_grad():
+        if bool(cfg.TRAIN.get('sup2d_aux_hand', False)) and ('hand17_img' in targets):
+            g2 = targets['hand17_img'].to(dev).float()[..., :2]
+            v2 = meta['hand17_trunc'].to(dev).float().reshape(B, 17)
+        else:
+            g2 = targets['orig_joint_img'].to(dev).float()[..., :2]
+            v2 = meta['orig_joint_trunc'].to(dev).float().reshape(B, 17)
+            if 'orig_joint_valid' in meta:
+                v2 = v2 * meta['orig_joint_valid'].to(dev).float().reshape(B, 17)
+        g2 = torch.stack([g2[..., 0] / cfg.output_hm_shape[2] * 2.0 - 1.0,
+                          g2[..., 1] / cfg.output_hm_shape[1] * 2.0 - 1.0], dim=-1)
+        g2_cl = g2.clamp(-1.0 + 1e-4, 1.0 - 1e-4)                                       # (B, 17, 2)
+
+    zf = F.grid_sample(jmap, g2_cl[:, :, None, :], mode='bilinear', align_corners=False)
+    z_j = F.normalize(zf.squeeze(-1).transpose(1, 2), dim=-1)                           # (B, 17, 128)
+
+    occ_frac = model_output.get('sf_occ_frac16', None)
+    z_occ_pool = None
+    pool_valid = None
+    if occ_frac is not None:
+        occ_f = occ_frac.to(dev).float()
+        with torch.no_grad():
+            occ_at_j = F.grid_sample(occ_f, g2_cl[:, :, None, :], mode='bilinear',
+                                     align_corners=False).squeeze(-1).squeeze(1)        # (B, 17)
+            occ_flat = (occ_f.reshape(-1) >= 0.5)                                       # (B * 256,)
+            m_pool = min(64, int(occ_flat.shape[0]))
+            scores = torch.rand(occ_flat.shape[0], device=dev) * occ_flat.float() - (~occ_flat).float()
+            top_idx = scores.topk(m_pool, dim=0).indices                                # (m_pool,)
+            pool_valid = occ_flat[top_idx]                                              # (m_pool,)
+        zg = jmap.permute(0, 2, 3, 1).reshape(-1, D)[top_idx]                           # (m_pool, 128)
+        z_occ_pool = F.normalize(zg, dim=-1)
+    else:
+        occ_at_j = z_j.new_zeros(B, 17)
+
+    with torch.no_grad():
+        if 'sf_front_vown' in model_output:
+            vown_map = torch.sigmoid(model_output['sf_front_vown'].detach().float())
+            vown_j = F.grid_sample(vown_map, g2_cl[:, :, None, :], mode='bilinear',
+                                   align_corners=False).squeeze(-1).squeeze(1)          # (B, 17)
+            if 'is_3D' in meta:
+                is3d = (meta['is_3D'].to(dev).float().reshape(B, 1) > 0.5)
+            else:
+                is3d = torch.ones(B, 1, dtype=torch.bool, device=dev)
+            vis_ok = is3d | (vown_j > 0.35)
+        else:
+            vis_ok = torch.ones(B, 17, dtype=torch.bool, device=dev)
+
+        N = B * 17
+        clean = ((v2 > 0.5) & (occ_at_j < 0.20) & vis_ok).reshape(N)                    # (N,)
+        pasted = ((v2 > 0.5) & (occ_at_j >= 0.5)).reshape(N)                            # (N,)
+        jid = torch.arange(17, device=dev)[None, :].expand(B, 17).reshape(N)            # (N,)
+        dist_jj = torch.cdist(g2_cl, g2_cl, p=2)                                        # (B, 17, 17)
+        far_4d = torch.ones(B, 17, B, 17, dtype=torch.bool, device=dev)
+        idx_b = torch.arange(B, device=dev)
+        far_4d[idx_b, :, idx_b, :] = (dist_jj >= 0.18)                                  # tranh day cung o N16
+        far_nn = far_4d.reshape(N, N)
+
+        same_j = (jid[:, None] == jid[None, :])
+        diag = torch.eye(N, dtype=torch.bool, device=dev)
+        clean_a = clean[:, None]
+        clean_b = clean[None, :]
+        pos_nn = clean_a & clean_b & same_j & (~diag)
+        neg_nn = (clean_a & clean_b & (~same_j) & far_nn) | (clean_a & pasted[None, :] & far_nn)
+
+    z_flat = z_j.reshape(N, D)
+    cos_nn = z_flat @ z_flat.transpose(0, 1)                                            # (N, N)
+    if z_occ_pool is not None:
+        m_ext = z_occ_pool.shape[0]
+        cos_ext = z_flat @ z_occ_pool.transpose(0, 1)                                   # (N, m_ext)
+        cos_all = torch.cat([cos_nn, cos_ext], dim=-1)                                  # (N, N + m_ext)
+        ext_pos = torch.zeros(N, m_ext, dtype=torch.bool, device=dev)
+        ext_neg = clean_a & pool_valid[None, :]
+        mask_pos = torch.cat([pos_nn, ext_pos], dim=-1)
+        mask_neg = torch.cat([neg_nn, ext_neg], dim=-1)
+    else:
+        cos_all = cos_nn
+        mask_pos = pos_nn
+        mask_neg = neg_nn
+
+    tau = float(cfg.TRAIN.get('sf_jnce_tau', 0.10))
+    val_a = clean & mask_pos.any(dim=-1) & mask_neg.any(dim=-1)                         # (N,)
+    md = mask_pos | mask_neg
+    lg = cos_all / tau
+    log_den = torch.logsumexp(lg.masked_fill(~md, -1e9), dim=-1, keepdim=True)
+    mp_f = mask_pos.float()
+    la = -((lg - log_den) * mp_f).sum(dim=-1) / mp_f.sum(dim=-1).clamp_min(1.0)         # (N,)
+    va_f = val_a.float()
+    loss = (la * va_f).sum() / va_f.sum().clamp_min(1.0) + 0.0 * jmap.sum()
+
+    with torch.no_grad():
+        mp_v = (mask_pos & val_a[:, None]).float()
+        mn_v = (mask_neg & val_a[:, None]).float()
+        pos_mean = (cos_all * mp_v).sum() / mp_v.sum().clamp_min(1.0)
+        neg_mean = (cos_all * mn_v).sum() / mn_v.sum().clamp_min(1.0)
+        gap = (pos_mean - neg_mean) * (va_f.sum() > 0).float()
+    return loss, {'sf_jnce': float(loss.detach().item()), 'sf_jnce_gap': float(gap.item())}
+
+
 def _v9_gate_loss(model_output, gt_pose_input, valid_joint):
     """[H2 v9_gate] (2026-11-17, PLAN_H1H2.md muc 6): BCE giua cong g (B, 17) va nhan mem g* (detach).
     g* = e_s~^2 / (e_s~^2 + e_l~^2): e_s = loi j3d_s (ctx_3d), e_l = loi lifter, MOI KHOP j chuan hoa bang trung binh
@@ -962,6 +1082,10 @@ class Teacher_Trainer:
         if getattr(args, 'resume_training', False) and load_dir:
             _restore_resume_state(self)
         _init_wandb()
+
+    @contextlib.contextmanager
+    def ema_scope(self):
+        yield None
 
     def _corrupt_joints(self, joints3d, epoch):
         """joints3d: (B,17,3) GT root-relative, met. Tra BAN SAO da che (dat 0) mot phan khop
@@ -1290,10 +1414,52 @@ class Student_Trainer:
         self.awl = AutomaticWeightedLoss(5).cuda()
         self.optimizer.add_param_group({'params': self.awl.parameters(), 'weight_decay': 0})
 
-        # Resume: nap AWL + projector KD + optimizer (sau khi da them nhom AWL; projector tao lai tu checkpoint)
+        # [§133] EMA trong so cho Student (chi tham so requires_grad, tiet kiem VRAM; mac dinh 0.0 = tat)
+        self.ema_decay = float(cfg.TRAIN.get('ema_decay', 0.0))
+        self.ema_step = 0
+        self.ema_params = None
+        if self.ema_decay > 0.0:
+            raw_net = self.model.module if hasattr(self.model, 'module') else self.model
+            self.ema_params = {k: p.detach().clone().float()
+                               for k, p in raw_net.named_parameters() if p.requires_grad}
+            print(f'===> [EMA] Student EMA bat: decay={self.ema_decay} ({len(self.ema_params)} tensor train)')
+
+        # Resume: nap AWL + projector KD + optimizer (+ khoi phuc raw_train_state_dict neu bat EMA)
         if resume and load_dir:
             _restore_resume_state(self, student=True)
         _init_wandb()
+
+    def _update_ema(self):
+        if self.ema_params is None:
+            return
+        self.ema_step += 1
+        d = min(self.ema_decay, (1.0 + self.ema_step) / (10.0 + self.ema_step))
+        raw_net = self.model.module if hasattr(self.model, 'module') else self.model
+        with torch.no_grad():
+            for k, p in raw_net.named_parameters():
+                if p.requires_grad and k in self.ema_params:
+                    self.ema_params[k].mul_(d).add_(p.detach().float(), alpha=1.0 - d)
+
+    @contextlib.contextmanager
+    def ema_scope(self):
+        """Hoan doi tam thoi tham so train sang trong so EMA khi danh gia va luu checkpoint."""
+        if self.ema_params is None:
+            yield None
+            return
+        raw_net = self.model.module if hasattr(self.model, 'module') else self.model
+        backup = {}
+        with torch.no_grad():
+            for k, p in raw_net.named_parameters():
+                if p.requires_grad and k in self.ema_params:
+                    backup[k] = p.detach().clone()
+                    p.data.copy_(self.ema_params[k].to(device=p.device, dtype=p.dtype))
+        try:
+            yield backup
+        finally:
+            with torch.no_grad():
+                for k, p in raw_net.named_parameters():
+                    if p.requires_grad and k in backup:
+                        p.data.copy_(backup[k])
 
     # ---------------- KD feature ----------------
     def _ensure_projectors(self, s_out):
@@ -1582,6 +1748,11 @@ class Student_Trainer:
                 nce_loss, nce_stats = _sf_bone_nce_loss(model_output, gt_pose_input, valid_joint)
                 loss = loss + nce_w * nce_loss
                 sf_stats.update(nce_stats)
+            jnce_w = float(cfg.TRAIN.get('sf_jnce_w', 0.0))
+            if jnce_w > 0.0 and 'sf_jnce_map16' in model_output:
+                jnce_loss, jnce_stats = _sf_joint_nce_loss(model_output, targets, meta)
+                loss = loss + jnce_w * jnce_loss
+                sf_stats.update(jnce_stats)
             # [sflean_dinov3] KD cosine tu DINOv3 ViT-S/16 dong bang vao N16 (chi luc train)
             dino_w = float(cfg.TRAIN.get('sf_dino_w', 0.0))
             if dino_w > 0.0 and 'sf_n16' in model_output:
@@ -1661,6 +1832,7 @@ class Student_Trainer:
             self.optimizer.zero_grad()
             loss.backward()
             self.optimizer.step()
+            self._update_ema()
             running_loss += float(loss.detach().item())
 
             step_stats = {
@@ -1745,6 +1917,7 @@ class Student_Trainer:
               + (f' | front: {avg["sf_front"]:.3f} (v {avg["sf_vown_acc"]:.3f}, d {avg["sf_dfront_mm"]:.1f}mm, '
                  f'p {avg["sf_part_acc"]:.3f})' if 'sf_front' in avg else '')
               + (f' | nce: {avg["sf_nce"]:.3f} (gap {avg["sf_nce_gap"]:+.3f})' if 'sf_nce' in avg else '')
+              + (f' | jnce: {avg["sf_jnce"]:.3f} (gap {avg["sf_jnce_gap"]:+.3f})' if 'sf_jnce' in avg else '')
               + (f' | dino_kd: {avg["sf_dino_kd"]:.4f}' if 'sf_dino_kd' in avg else ''))
         if 'sf_res24_deg' in avg:                                                    # [§127]
             nm24 = ('Pelvis', 'L_Hip', 'R_Hip', 'Spine1', 'L_Knee', 'R_Knee', 'Spine2', 'L_Ankle', 'R_Ankle', 'Spine3',
