@@ -268,6 +268,13 @@ def _smpl_hard_losses(trainer, model_output, targets, meta, gt_fit_joint_cam, fi
     log_sigma = _joint_log_sigma(trainer)
     if log_sigma is None:
         loss_smpl_joint_cam = coord.mean()
+        ps_mesh_j3d_w = float(cfg.TRAIN.get('sup3d_pseudo_mesh_j3d_w', 0.0)) if sup3d else 0.0
+        if ps_mesh_j3d_w > 0.0:
+            # [2026-12-25] Them loss khop 3D gia (MSCOCO / CrowdPose, is_3D = 0) cho mesh SMPL (cung huong ctx_3d)
+            jvalid_ps = fit_joint_trunc * is_valid_fit[:, None, None] * (1.0 - is3d)[:, None, None]
+            coord_ps = trainer.jotr_coord_loss(pred_pose, gt_fit_joint_cam, jvalid_ps)
+            denom_ps = (jvalid_ps.float().sum() * 3.0).clamp_min(1.0)
+            loss_smpl_joint_cam = loss_smpl_joint_cam + ps_mesh_j3d_w * (coord_ps.sum() / denom_ps)
     else:
         # [E] Do bat dinh tung khop. KHONG dua NLL (|e| / sigma + log sigma, co the AM) vao AWL: AWL gia dinh loss >= 0,
         # loss am -> 0.5 / p^2 no tung (log epoch 6-11: trong so smpl_joint_cam 43 -> 7.5e5) -> train vo.

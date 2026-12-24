@@ -693,6 +693,10 @@ cfg.TRAIN.sup_norm_valid = False
 # Loss mocap giu NGUYEN nhu cu (chuan hoa rieng); loss gia chuan hoa theo so mau gia. Khong dung cho mesh / SMPL /
 # JRE-r3D. 0 = tat (nhu cu). Ly do: knock-out §102d (tang L1 / nhanh part, sym co ich tren mocap, co hai tren in-the-wild).
 cfg.TRAIN.sup3d_pseudo_skel_w = 0.0
+# (2026-12-25) Khi bat sup3d_mocap_only: THEM loss khop 3D gia (MSCOCO / CrowdPose, is_3D = 0) cho mesh SMPL
+# (smpl_joint_cam, ca tang cuoi lan refine_history), cung trong so voi sup3d_pseudo_skel_w de giam lech ctx vs mesh.
+# Khong dung cho mesh_loss / smpl_pose / smpl_shape. 0 = tat (nhu cu).
+cfg.TRAIN.sup3d_pseudo_mesh_j3d_w = 0.0
 # [2026-12-10, §92] Bo loss dinh mesh (mesh_loss) khoi tong loss / AWL (JOTR khong co loss nay). Van log gia tri.
 cfg.TRAIN.no_mesh_loss = False
 
