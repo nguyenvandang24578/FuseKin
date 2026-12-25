@@ -103,6 +103,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, Subset
+from tqdm import tqdm
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
@@ -856,7 +857,8 @@ def run_fit_ctx(name, model, dev):
                         num_workers=cfg.DATASET.workers, worker_init_fn=lambda w: np.random.seed(args.seed + w))
     conds = list(FIT_CONDS)
     R = {c: defaultdict(list) for c in conds}
-    for inputs, targets, meta in loader:
+    bar = tqdm(loader, desc=f'D4 {name}', unit='batch', dynamic_ncols=True)        # thanh tien do theo batch
+    for inputs, targets, meta in bar:
         img = inputs['img'].to(dev).float()
         B = img.shape[0]
         jm = inputs['joints_mask'].to(dev).float().reshape(B, 17)
@@ -874,6 +876,7 @@ def run_fit_ctx(name, model, dev):
         for cname in conds:
             if cname == 'fit_vposer' and z0 is None:
                 continue
+            bar.set_postfix_str(cname)                                             # dang chay dieu kien nao
             mesh = out['smpl_mesh_cam'].float() if cname == 'base' else \
                 fit_smpl(sm, reg, root, aa0, shape, None if z0 is None else z0.float(), ctx, cname, args.fit_steps)
             mesh17 = torch.einsum('jk,bkc->bjc', reg, mesh)
