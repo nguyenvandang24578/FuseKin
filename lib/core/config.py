@@ -444,6 +444,13 @@ cfg.MODEL.sf_head_last_only = False
 #                   + 1 lop EncLayer lien chuoi + dua bu tia nhin crop cam_r vao truy van pose_read va vz_h.
 cfg.MODEL.sf_jnce_proj = False
 cfg.MODEL.sf_head_v3 = False
+# [if_e2e] (2026-12-25, nguoi dung duyet) FuseKin IF-Gate (lib/models/fusekin_if.py):
+#   Image-First + Occlusion-Gated 3D Skeleton Prior + 4-layer Cascade SMPL Decoder (doc ca N8 va N16/N32, diem chieu
+#   vong lap tu chinh mesh SMPL -> triet tieu do roi ctx -> mesh). Mac dinh TAT (= giu nguyen 100% hanh vi cu).
+cfg.MODEL.if_e2e = False
+cfg.MODEL.if_drop3d_sample = 0.35   # xac suat drop3d toan mau trong IF-Gate (chong luoi bam lift)
+cfg.MODEL.if_drop3d_joint = 0.15    # xac suat drop3d tung khop trong IF-Gate
+cfg.MODEL.if_surf_evid = False      # True: bom bang chung be mat lo ro V_own * MLP([xy, D_front, P_part]) vao joint_tok
 cfg.MODEL.v11_dim = 256
 cfg.MODEL.v11_enc_layers = 3
 cfg.MODEL.v11_dec_layers = 4

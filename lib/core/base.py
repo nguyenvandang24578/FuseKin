@@ -1732,6 +1732,8 @@ class Student_Trainer:
             if 'sf_align_mm' in model_output:
                 sf_stats['sf_align_mm0'] = float(model_output['sf_align_mm0'].float().mean().item())
                 sf_stats['sf_align_mm'] = float(model_output['sf_align_mm'].float().mean().item())
+            if 'if_gate_stats' in model_output:
+                sf_stats.update(model_output['if_gate_stats'])
             # [§127] phat nhe delta 6D cua res24 + goc bu tung khop (do)
             if 'sf_res24_delta' in model_output:
                 r24_reg = (model_output['sf_res24_delta'].float() ** 2).mean()
@@ -1925,6 +1927,8 @@ class Student_Trainer:
                  f'p {avg["sf_part_acc"]:.3f})' if 'sf_front' in avg else '')
               + (f' | nce: {avg["sf_nce"]:.3f} (gap {avg["sf_nce_gap"]:+.3f})' if 'sf_nce' in avg else '')
               + (f' | jnce: {avg["sf_jnce"]:.3f} (gap {avg["sf_jnce_gap"]:+.3f})' if 'sf_jnce' in avg else '')
+              + (f' | if_gate: {avg["if_gate_mean"]:.3f} (vis {avg["if_gate_vis"]:.3f} / occ {avg["if_gate_occ"]:.3f})'
+                 if 'if_gate_mean' in avg else '')
               + (f' | dino_kd: {avg["sf_dino_kd"]:.4f}' if 'sf_dino_kd' in avg else ''))
         if 'sf_res24_deg' in avg:                                                    # [§127]
             nm24 = ('Pelvis', 'L_Hip', 'R_Hip', 'Spine1', 'L_Knee', 'R_Knee', 'Spine2', 'L_Ankle', 'R_Ankle', 'Spine3',

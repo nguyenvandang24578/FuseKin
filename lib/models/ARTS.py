@@ -204,6 +204,9 @@ class ARTS(nn.Module):
 
 
 def get_model(num_joint, embed_dim, depth=None):
+    if cfg.MODEL.get('if_e2e', False):                 # (2026-12-25) FuseKin IF-Gate: Image-First + Occlusion-Gated Prior + Cascade SMPL
+        from models.fusekin_if import IFNet
+        return IFNet()
     if cfg.MODEL.get('hvf_e2e', False):                # (2026-12-08) mo hinh 2 HVF: chon gia thuyet theo chuoi chi + Head G
         from models.fusekin_sf2 import SF2Net
         return SF2Net('hvf')
