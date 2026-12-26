@@ -43,6 +43,8 @@ Ket qua: <out_dir>/static.txt, report.txt, stats.json, <set>_attn_{random,best,w
      --fit_steps buoc (Adam) de 17 khop H36M hoi quy tu mesh khop ctx_3d (detach, goc tai Pelvis), beta GIU NGUYEN.
        base | fit0 (giai ma lai 0 buoc, kiem tra khop base) | fit_aa (toi uu tu do axis-angle 22 khop) |
        fit_aa_reg (+ phat lech khoi pose ban dau) | fit_vposer (toi uu z VPoser + root -> pose hop ly).
+     (2026-12-26, §136) Gauss-Newton thay Adam: fit_gn (z + goc goc) | fit_gn_z (chi z, giu goc goc cua head);
+       --gn_iters vong, --gn_lam giu nghiem gan du doan cua head. Them cot MPVPE. Chon dieu kien bang --fit_conds.
   D5. (2026-12-17, §118, --flip_test) Student sua loi LAT DO SAU bang ANH hay bang hieu biet dang nguoi: luc test them
      nhieu lat do sau (_lift_depth_noise cua §100, moi mau, xac suat lat moi xuong --flip_bone_p, xoay --flip_rot) vao
      pose lifter (monkeypatch model.lift, KHONG sua model), cung nhieu cho moi dieu kien (seed):
@@ -88,6 +90,10 @@ parser.add_argument('--img_ko', action='store_true', help='(§112) D2: tron anh 
 parser.add_argument('--gd1_ko', action='store_true', help='(§115) D3: bo phan sua j3d cua GD1 luc test')
 parser.add_argument('--fit_ctx', action='store_true', help='(§116) D4: toi uu SMPL luc test cho khop mesh bam ctx')
 parser.add_argument('--fit_steps', type=int, default=100)
+parser.add_argument('--fit_conds', type=str, default='',
+                    help='(§136) dieu kien D4, cach nhau dau phay (rong = 5 dieu kien cu); base luon duoc chay')
+parser.add_argument('--gn_iters', type=int, default=3, help='(§136) so vong Gauss-Newton')
+parser.add_argument('--gn_lam', type=float, default=3e-3, help='(§136) he so phat ||p - p0||^2 (p = z, goc goc)')
 parser.add_argument('--flip_test', action='store_true', help='(§118) D5: lat do sau pose lifter luc test, co / khong anh')
 parser.add_argument('--flip_bone_p', type=float, default=0.25, help='(§118) xac suat lat moi xuong (nhu sf_lift_noise_bone_p)')
 parser.add_argument('--flip_rot', type=float, default=0.0, help='(§118) xoay quanh truc doc +- do (0 = chi lat)')
@@ -795,6 +801,7 @@ def report_flip(name, res, n):
 # D4. (§116) Muc tran "mesh bam ctx": toi uu SMPL luc test
 # ---------------------------------------------------------------------------------------------------------
 FIT_CONDS = ('base', 'fit0', 'fit_aa', 'fit_aa_reg', 'fit_vposer')
+GN_CONDS = ('fit_gn', 'fit_gn_z')                                             # [§136] Gauss-Newton
 
 
 def fit_smpl(sm, reg, root, aa0, shape, z0, ctx, mode, steps):
@@ -842,6 +849,61 @@ def fit_smpl(sm, reg, root, aa0, shape, z0, ctx, mode, steps):
 
 
 @torch.no_grad()
+def fit_gn(sm, reg, root, aa0, shape, z0, ctx, free_root, iters, lam, eps=1e-2, chunk=8):
+    """[§136] Gauss-Newton: min_p ||J17(mesh(p)) - ctx||^2 + lam ||p - p0||^2, p = z (32) [+ goc goc aa (3)], beta giu nguyen.
+    Jacobian bang sai phan tien (eps); moi vong thu buoc 1, 1/2, 1/4 tung mau, khong buoc nao giam ham muc tieu thi dung yen.
+    Tra mesh (B, V, 3)."""
+    B, nz = z0.shape
+    r0 = aa0[:, :3]
+    p0 = torch.cat([z0, r0], dim=1) if free_root else z0.clone()                   # (B, P)
+    P = p0.shape[1]
+    tgt = ctx.reshape(B, -1)                                                        # (B, 51)
+
+    def mesh_of(p, n):
+        # p (B * n, P): n bien the lien tiep cua moi mau
+        body = sm.vposer(p[:, :nz]).reshape(B * n, -1)                              # (B * n, 69)
+        rr = p[:, nz:] if free_root else r0.repeat_interleave(n, dim=0)
+        aa = torch.cat([rr, body[:, :63], torch.zeros_like(body[:, 63:])], dim=1)   # ban tay = 0 nhu decode
+        m, _ = sm.human_model_layer(aa, shape.repeat_interleave(n, dim=0), aa.new_zeros(B * n, 3))
+        return m
+
+    def j17_of(p, n):
+        j = torch.einsum('jk,bkc->bjc', reg, mesh_of(p, n))
+        return (j - j[:, root:root + 1]).reshape(B, n, -1)                          # (B, n, 51)
+
+    def cost_of(res, p):
+        # res (B, n, 51), p (B, n, P) -> (B, n)
+        return (res ** 2).sum(-1) + lam * ((p - p0[:, None]) ** 2).sum(-1)
+
+    p = p0.clone()
+    r = j17_of(p, 1)[:, 0] - tgt                                                    # (B, 51)
+    c = cost_of(r[:, None], p[:, None])[:, 0]                                       # (B,)
+    eye = torch.eye(P, device=p.device, dtype=p.dtype)
+    alphas = p.new_tensor([1.0, 0.5, 0.25]).reshape(1, 3, 1)
+    ar = torch.arange(B, device=p.device)
+    for _ in range(int(iters)):
+        cols = []
+        for k in range(0, P, chunk):
+            d = eye[k:k + chunk] * eps                                              # (n, P)
+            n = d.shape[0]
+            jp = j17_of((p[:, None] + d[None]).reshape(B * n, P), n)                # (B, n, 51)
+            cols.append((jp - (r + tgt)[:, None]) / eps)
+        Jt = torch.cat(cols, dim=1)                                                 # (B, P, 51) = J^T
+        A = Jt @ Jt.transpose(1, 2) + lam * eye[None]                               # (B, P, P)
+        g = (Jt @ r[..., None])[..., 0] + lam * (p - p0)                            # (B, P)
+        step = -torch.linalg.solve(A, g[..., None])[..., 0]
+        cand = p[:, None] + alphas * step[:, None]                                  # (B, 3, P)
+        rc = j17_of(cand.reshape(B * 3, P), 3) - tgt[:, None]
+        cc = cost_of(rc, cand)
+        best, bi = cc.min(dim=1)
+        ok = best < c
+        p = torch.where(ok[:, None], cand[ar, bi], p)
+        r = torch.where(ok[:, None], rc[ar, bi], r)
+        c = torch.where(ok, best, c)
+    return mesh_of(p, 1)
+
+
+@torch.no_grad()
 def run_fit_ctx(name, model, dev):
     from utils.img_lifter_tools import pa_errors
     sm = model.smpl_model
@@ -855,8 +917,13 @@ def run_fit_ctx(name, model, dev):
         idx = np.sort(np.random.RandomState(args.seed).choice(len(ds), args.max_samples, replace=False))
     loader = DataLoader(Subset(ds, idx.tolist()), batch_size=args.batch_size, shuffle=False,
                         num_workers=cfg.DATASET.workers, worker_init_fn=lambda w: np.random.seed(args.seed + w))
-    conds = list(FIT_CONDS)
+    conds = [c.strip() for c in args.fit_conds.split(',') if c.strip()] or list(FIT_CONDS)
+    conds = ['base'] + [c for c in conds if c != 'base']                          # base luon co, dung dau
+    bad = [c for c in conds if c not in FIT_CONDS + GN_CONDS]
+    if bad:
+        raise ValueError(f'--fit_conds khong hop le: {bad} (chon trong {FIT_CONDS + GN_CONDS})')
     R = {c: defaultdict(list) for c in conds}
+    reg_pel = sm.joint_regressor_t[:1].to(dev).float()                            # Pelvis SMPL: goc cua MPVPE (nhu PW3D.evaluate)
     bar = tqdm(loader, desc=f'D4 {name}', unit='batch', dynamic_ncols=True)        # thanh tien do theo batch
     for inputs, targets, meta in bar:
         img = inputs['img'].to(dev).float()
@@ -865,6 +932,8 @@ def run_fit_ctx(name, model, dev):
         gt17 = torch.einsum('jk,bkc->bjc', reg, targets['smpl_mesh_cam'].to(dev).float())
         gt17 = gt17 - gt17[:, root:root + 1]
         gt14 = gt17[:, ev]
+        gt_mesh = targets['smpl_mesh_cam'].to(dev).float()
+        gt_mesh = gt_mesh - torch.einsum('jk,bkc->bjc', reg_pel, gt_mesh)
         torch.manual_seed(args.seed)
         out = model(img, inputs['joints'].to(dev).float(), is_train=False, joints_mask=jm,
                     cam_bbox=inputs['cam_bbox'].to(dev).float())
@@ -874,12 +943,18 @@ def run_fit_ctx(name, model, dev):
         shape = out['smpl_shape'].float()
         z0 = out.get('v10_vposer_z')
         for cname in conds:
-            if cname == 'fit_vposer' and z0 is None:
+            if cname in ('fit_vposer',) + GN_CONDS and z0 is None:
                 continue
             bar.set_postfix_str(cname)                                             # dang chay dieu kien nao
-            mesh = out['smpl_mesh_cam'].float() if cname == 'base' else \
-                fit_smpl(sm, reg, root, aa0, shape, None if z0 is None else z0.float(), ctx, cname, args.fit_steps)
+            if cname == 'base':
+                mesh = out['smpl_mesh_cam'].float()
+            elif cname in GN_CONDS:                                                    # [§136]
+                mesh = fit_gn(sm, reg, root, aa0, shape, z0.float(), ctx, cname == 'fit_gn', args.gn_iters, args.gn_lam)
+            else:
+                mesh = fit_smpl(sm, reg, root, aa0, shape, None if z0 is None else z0.float(), ctx, cname, args.fit_steps)
             mesh17 = torch.einsum('jk,bkc->bjc', reg, mesh)
+            mesh_c = mesh - torch.einsum('jk,bkc->bjc', reg_pel, mesh)
+            R[cname]['mesh_mpvpe'].append((torch.norm(mesh_c - gt_mesh, dim=-1).mean(-1) * 1000).cpu())
             for key, p17 in (('mesh', mesh17), ('ctx', ctx)):
                 p17 = p17 - p17[:, root:root + 1]
                 p14 = p17[:, ev]
@@ -901,6 +976,8 @@ def run_fit_ctx(name, model, dev):
             o[f'{key}_thay'] = float(d[f'{key}_err_thay'].sum() / d['n_thay'].sum().clamp_min(1))
         o['ti_le_sot'] = float(d['n_sot'].sum() / (d['n_sot'].sum() + d['n_thay'].sum()))
         res[c] = o
+    for c in res:                                                                  # [§136] MPVPE (goc Pelvis SMPL)
+        res[c]['mesh_mpvpe'] = float(torch.cat(R[c]['mesh_mpvpe']).mean())
     return res, int(sum(len(v) for v in R['base']['mesh_mpjpe']))
 
 
@@ -1149,7 +1226,8 @@ def report_knockout(name, res, n, title='KNOCK-OUT HyperGCN',
     log(f'=== D. {title}: {name} ({n} mau; 14 khop MPJPE / PA; sot / thay = MPJPE17 theo mask detector, '
         f'ti le sot {b["ti_le_sot"] * 100:.1f}%) ===')
     log(f'{"dieu kien":14s} | {"mesh MPJPE":>10s} {"PA":>7s} | {"ctx MPJPE":>10s} {"PA":>7s} | '
-        f'{"mesh sot":>8s} {"thay":>7s} | {"ctx sot":>8s} {"thay":>7s}')
+        f'{"mesh sot":>8s} {"thay":>7s} | {"ctx sot":>8s} {"thay":>7s}'
+        + (f' | {"MPVPE":>8s}' if 'mesh_mpvpe' in b else ''))                       # [§136] chi D4 co cot nay
     keys = ('mesh_mpjpe', 'mesh_pa', 'ctx_mpjpe', 'ctx_pa', 'mesh_sot', 'mesh_thay', 'ctx_sot', 'ctx_thay')
     for c, o in res.items():
         if c == 'base':
@@ -1157,7 +1235,9 @@ def report_knockout(name, res, n, title='KNOCK-OUT HyperGCN',
         else:
             vals = [f'{o[k] - b[k]:+.2f}' for k in keys]
         log(f'{c:14s} | {vals[0]:>10s} {vals[1]:>7s} | {vals[2]:>10s} {vals[3]:>7s} | '
-            f'{vals[4]:>8s} {vals[5]:>7s} | {vals[6]:>8s} {vals[7]:>7s}')
+            f'{vals[4]:>8s} {vals[5]:>7s} | {vals[6]:>8s} {vals[7]:>7s}'
+            + ((f' | {o["mesh_mpvpe"]:8.2f}' if c == 'base' else f' | {o["mesh_mpvpe"] - b["mesh_mpvpe"]:+8.2f}')
+               if 'mesh_mpvpe' in b else ''))
     log(legend)
     log()
 
@@ -1180,7 +1260,7 @@ def main():
     for name in [s.strip() for s in args.sets.split(',') if s.strip()]:
         if args.fit_ctx:                                                            # [§116]
             fc, n_fc = run_fit_ctx(name, model, dev)
-            report_knockout(name, fc, n_fc, title=f'D4 MESH BAM CTX ({args.fit_steps} buoc toi uu luc test)',
+            report_knockout(name, fc, n_fc, title=f'D4 MESH BAM CTX (Adam {args.fit_steps} buoc | GN {args.gn_iters} vong, lam {args.gn_lam:g})',
                             legend='(base = tuyet doi; dong khac = chenh lech so base, - la TOT hon; cot ctx khong doi)')
             all_stats.setdefault(name, {})['fit_ctx'] = fc
         if args.sign_test:                                                          # [§119]
