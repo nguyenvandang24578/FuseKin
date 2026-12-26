@@ -105,7 +105,7 @@ TRAIN:
   optimizer: 'adamw'
   weight_decay: 0.0001
   sup3d_mocap_only: True       # loss 3D AWL chi tren Human36M / MuCo
-  sup3d_pseudo_skel_w: 0.0     # mac dinh 0.0 (neu psmesh hieu qua tren OC/PC/Crowd co the bat 0.3)
+  sup3d_pseudo_skel_w: 0.3     # [§137 psmesh] bat 0.3 cho khop SMPL tren COCO / CrowdPose (keo PC -2.68 mm)
   sup3d_pseudo_mesh_j3d_w: 0.0 # giu 0.0 (khong bat dong thoi voi sup3d_pseudo_skel_w trong IF-Gate)
   sf_sign_w: 0.0               # TAT (IF-Gate khong con bone_head lat dau dz)
   sf_occ_paste_prob: 0.35      # dan che khuat online trong batch vao backbone Student

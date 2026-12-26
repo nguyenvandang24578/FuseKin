@@ -23,10 +23,11 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from core.config import cfg
+from models.ARTS import make_heatmaps
 from models.backbones.resnet import ResNetBackbone
 from models.fusekin_sf import (
     CCFF, CleanHyperGCNLayer, FrontSurfHead, N_SURF_PARTS, SFFusionBlock,
-    build_smpl_vert_part_id, sine_pos_pts,
+    build_smpl_vert_part_id, sine_pos_pts, wp_fit,
 )
 from models.fusekin_v8 import EncLayer, V8Head, rot6d_to_rotmat
 from models.fusekin_v10 import (
@@ -35,6 +36,7 @@ from models.fusekin_v10 import (
 )
 from models.fusekin_v11 import (
     CLIFFCamEmbed, F16Sampler, ReliabilityRouter, TORSO_HIP_IDX, V11Head, V11Net,
+    _batch_occ_paste, _lift_depth_noise, _lift_depth_noise_all,
 )
 from models.hybrik_smpl import rotmat_to_aa_safe
 from models.img_lifter import H36M_BONES
@@ -267,7 +269,11 @@ class IFHead(nn.Module):
             SFFusionBlock(dim, use_bi_attn=use_bi_attn, dist_bias=False, smpl_in_fusion=True)
             for _ in range(self.n_dec)
         ])
-        self.hgcn_layers = nn.ModuleList([CleanHyperGCNLayer(dim) for _ in range(self.n_dec)])
+        # Chi bat HyperGCN o L0 va L3 (nhu SF-lean: L1-L2 khong can nhieu lop HyperGCN)
+        self.hgcn_layers = nn.ModuleList([
+            CleanHyperGCNLayer(dim) if (i == 0 or i == self.n_dec - 1) else None
+            for i in range(self.n_dec)
+        ])
 
         self.register_buffer('rd_p', torch.tensor([p for p, _ in H36M_BONES], dtype=torch.long), persistent=False)
         self.register_buffer('rd_c', torch.tensor([c for _, c in H36M_BONES], dtype=torch.long), persistent=False)
@@ -343,8 +349,9 @@ class IFHead(nn.Module):
         self.register_buffer('init_j17', j0, persistent=False)
 
     @torch.no_grad()
-    def project_mesh_crop(self, out_i, cam_bbox):
-        """Chieu khop H36M-17 cua mesh SMPL (da xoay ve he camera crop) sang [-1, 1]^2, dong nhat train & test."""
+    def project_mesh_wp(self, out_i, cam_bbox, ref_xy, w_ref):
+        """Chieu khop H36M-17 cua mesh SMPL (he crop) va neo weak-perspective vao ref_xy (nhu SFHead.project)
+        de diem doc N16/N32 o L1..L3 khong bi truot khi cam tu doan lech."""
         mesh_render = out_i['smpl_mesh_cam_render'].float()
         mesh_cam = out_i['smpl_mesh_cam'].float()
         if cam_bbox is not None:
@@ -355,14 +362,10 @@ class IFHead(nn.Module):
         else:
             mesh_crop = mesh_render
         j = torch.einsum('jv,bvc->bjc', self.j_h36m, mesh_crop)
-        z = j[:, :, 2].clamp_min(0.2)
-        x = j[:, :, 0] / z * float(cfg.DATASET.focal[0]) + float(cfg.DATASET.princpt[0])
-        y = j[:, :, 1] / z * float(cfg.DATASET.focal[1]) + float(cfg.DATASET.princpt[1])
-        xy = torch.stack([
-            x / float(cfg.input_img_shape[1]) * 2.0 - 1.0,
-            y / float(cfg.input_img_shape[0]) * 2.0 - 1.0,
-        ], dim=-1)
-        return xy.clamp(-1.0 + 1e-4, 1.0 - 1e-4)
+        P = j[..., :2]
+        s, t = wp_fit(P, ref_xy.detach(), w_ref)
+        xy = (s * P + t).clamp(-1.0 + 1e-4, 1.0 - 1e-4)
+        return xy
 
     def read_pts33(self, xy):
         """33 diem doc anh: 17 khop + 16 trung diem xuong trong [-1, 1]^2."""
@@ -424,8 +427,10 @@ class IFHead(nn.Module):
         shape = self.init_shape.expand(B, -1).clone()
         cam = fmap.new_zeros(B, 3, dtype=torch.float32)
 
+        w_ref = 1.0 / torch.exp(ref_logb.float()).clamp_min(0.25) ** 2
         xy = xy0.detach()
         j17_prev = self.init_j17.expand(B, -1, -1)
+        body_tok = None
         rp_xys = [xy]
         layer_outs = []
         j17_layers = []
@@ -452,7 +457,8 @@ class IFHead(nn.Module):
                 smpl_tok, joint_tok, smpl_pos, qpos_3d, qpos_2d, mem2d, mpos2d, sample_feat, sample_pos,
                 xy=xy, hw=(h, w),
             )
-            joint_tok, body_tok = self.hgcn_layers[i](joint_tok)
+            if self.hgcn_layers[i] is not None:
+                joint_tok, body_tok = self.hgcn_layers[i](joint_tok)
 
             pose_tok = smpl_tok[:, 0].float()
             shape_tok = smpl_tok[:, 1].float()
@@ -492,7 +498,7 @@ class IFHead(nn.Module):
             j17_layers.append(j17_i)
             j17_prev = j17_i
 
-            xy = self.project_mesh_crop(out_i, cam_bbox)
+            xy = self.project_mesh_wp(out_i, cam_bbox, ref_xy, w_ref)
             rp_xys.append(xy)
 
         result = layer_outs[-1]
@@ -525,7 +531,68 @@ class IFHead(nn.Module):
 class IFNet(nn.Module):
     """Vo boc FuseKin IF-Gate: Backbone ResNet-50 SimpleBaseline + Refiner2D / ImgLifter dong bang + IFHead."""
     lift = V11Net.lift
-    forward = V11Net.forward
+
+    def forward(self, image, joints, is_train=True, joints_mask=None, pose_2d=None, cam_bbox=None,
+                joints30=None, joints30_mask=None, jpose=None, vrot_flag=None, lnoise_flag=None):
+        assert cam_bbox is not None, "FuseKin IF-Gate can inputs['cam_bbox']"
+        B = image.shape[0]
+        p2 = joints[:, 0] if joints.dim() == 4 else joints
+        if joints_mask is None:
+            m = (p2[..., 2:3] > 0).float() if p2.shape[-1] >= 3 else torch.ones_like(p2[..., :1])
+        else:
+            m = joints_mask.reshape(B, N_JOINT, 1).float()
+
+        lift, hyp, ref_xy, ref_logb = self.lift(image, p2, m, cam_bbox, jpose)
+        if self.training and bool(cfg.MODEL.get('sf_lift_noise_all', False)):
+            PP = _lift_depth_noise_all(
+                torch.cat([lift[:, None], hyp], dim=1), lnoise_flag,
+                cfg.MODEL.get('sf_lift_noise_prob', 0.7), cfg.MODEL.get('sf_lift_noise_other_prob', 0.45),
+                cfg.MODEL.get('sf_lift_noise_bone_p', 0.25), cfg.MODEL.get('sf_lift_noise_tilt_std', 0.20),
+                cfg.MODEL.get('sf_lift_noise_rot_deg', 15.0))
+            lift, hyp = PP[:, 0], PP[:, 1:]
+        elif self.training and lnoise_flag is not None and bool(cfg.MODEL.get('sf_lift_noise_h36m', False)):
+            PP = _lift_depth_noise(torch.cat([lift[:, None], hyp], dim=1), lnoise_flag,
+                                   cfg.MODEL.get('sf_lift_noise_prob', 0.7), cfg.MODEL.get('sf_lift_noise_bone_p', 0.25),
+                                   cfg.MODEL.get('sf_lift_noise_rot_deg', 15.0))
+            lift, hyp = PP[:, 0], PP[:, 1:]
+
+        occ_frac16 = None
+        img_bb = image
+        occ_prob = float(cfg.TRAIN.get('sf_occ_paste_prob', 0.0))
+        if self.training and is_train and occ_prob > 0.0:
+            img_bb, m, occ_frac16 = _batch_occ_paste(image, p2, m, occ_prob)
+            # Va lech train/test cua cong g_j: khop bi dan che occ_paste cung bi nhieu manh lift/hyp (+ tang std3)
+            with torch.no_grad():
+                occ_at_j = F.grid_sample(occ_frac16.float(), ref_xy.float()[:, :, None, :].clamp(-1.0 + 1e-4, 1.0 - 1e-4),
+                                         mode='bilinear', align_corners=False).squeeze(-1).squeeze(1)   # (B, 17)
+                occ_m = (occ_at_j >= 0.35).float()[:, :, None]                                         # (B, 17, 1)
+                if bool((occ_m > 0).any()):
+                    occ_m[:, 0] = 0.0                                  # khong them nhieu vao Pelvis (goc)
+                    sc = lift.new_tensor([0.02, 0.02, 0.08])           # sai chu yeu theo do sau
+                    n_sh = torch.randn_like(lift) * sc                 # nhieu CHUNG cho moi gia thuyet
+                    bump = (torch.rand(B, 1, 1, 1, device=lift.device) < 0.5).to(hyp.dtype)
+                    n_k = torch.randn_like(hyp) * sc * 0.5 * bump      # chi 50% mau tang them std3
+                    n_k = n_k - n_k.mean(dim=1, keepdim=True)          # giu nguyen trung binh hyp == lift
+                    lift = lift + occ_m * n_sh
+                    hyp = hyp + occ_m[:, None] * (n_sh[:, None] + n_k)
+
+        if self.training and self.joint_drop > 0:
+            m = m * (torch.rand_like(m) >= self.joint_drop).float()
+
+        heat = make_heatmaps(p2, m, size=image.shape[-1] // 4, sigma=float(cfg.MODEL.v3_heatmap_sigma))
+        if self.ccff:
+            fmap, _, f16, f32 = self.backbone(img_bb, heatmap=heat, return_f16=True, return_f32=True)
+            out = self.smpl_model(fmap, f16, p2[..., :2].float(), m, is_train=is_train,
+                                  cam_bbox=cam_bbox.float(),
+                                  lift=lift, hyp=hyp, ref_xy=ref_xy, ref_logb=ref_logb, keep_s=None, f32=f32)
+        else:
+            fmap, _, f16 = self.backbone(img_bb, heatmap=heat, return_f16=True)
+            out = self.smpl_model(fmap, f16, p2[..., :2].float(), m, is_train=is_train,
+                                  cam_bbox=cam_bbox.float(),
+                                  lift=lift, hyp=hyp, ref_xy=ref_xy, ref_logb=ref_logb, keep_s=None)
+        if occ_frac16 is not None:
+            out['sf_occ_frac16'] = occ_frac16
+        return out
 
     def train(self, mode=True):
         super().train(mode)
