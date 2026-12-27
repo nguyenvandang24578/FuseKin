@@ -28,6 +28,7 @@ Do 4 nhom so:
 
 LUU Y: 3DPW chi co nhan vai nguoi / anh -> nguoi khong nhan van co the che ma khong duoc tinh. Thu tu truoc / sau khi hai
 nguoi om sat phu thuoc do chinh xac cua mesh GT -> phai nhin hinh. v_gt / g_gt dung GT: CHI chan doan, khong bao cao.
+VAT che (nhieu o 3dpw-oc) KHONG duoc tinh: khop bi vat che van nam trong nhom 'thay ro'.
 
 Ra (mac dinh output/diag_vown_<set>_<ten run>/): report.txt, stats.json, pred.npz, tong_hop.jpg, mau_*.jpg. Moi hinh 4 cot:
   1 crop + khop GT (xanh la = thay ro, hong = nguoi khac che, vang = tu che, xam = bien / khong ro)
@@ -54,7 +55,7 @@ def parse_args():
     p = argparse.ArgumentParser(description='V_own va cong g cua IF-Gate tren che khuat that')
     p.add_argument('--cfg', type=str, required=True)
     p.add_argument('--ckpt', type=str, required=True)
-    p.add_argument('--set', type=str, default='3dpw-pc', choices=['3dpw-pc', '3dpw-crowd'])
+    p.add_argument('--set', type=str, default='3dpw-pc', choices=['3dpw', '3dpw-oc', '3dpw-pc', '3dpw-crowd'])
     p.add_argument('--gpu', type=str, default='0')
     p.add_argument('--num', type=int, default=0, help='0 = toan bo tap; > 0 = lay ngau nhien N mau (thu nhanh)')
     p.add_argument('--num_vis', type=int, default=16)
