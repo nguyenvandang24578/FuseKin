@@ -655,6 +655,8 @@ cfg.TRAIN.sf_dino_ckpt = ''
 cfg.TRAIN.sf_dino_repo = 'dinov3'
 cfg.TRAIN.sf_dino_dim = 384
 cfg.TRAIN.sf_dino_mask_occ = False
+# [2026-12-28] Relational / Patch-Affinity KD giua ma tran tuong dong 256x256 cua N16 va DINOv3 (0 FLOPs test).
+cfg.TRAIN.sf_dino_rel_w = 0.0
 cfg.TRAIN.print_freq = 20
 cfg.TRAIN.batch_size = 32
 cfg.TRAIN.shuffle = True

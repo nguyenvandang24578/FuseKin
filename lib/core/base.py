@@ -683,7 +683,18 @@ def _sf_dino_kd_loss(trainer, model_output, input_image):
         loss = (dist * w).sum() / w.sum().clamp_min(1.0)
     else:
         loss = dist.mean()
-    return loss, {'sf_dino_kd': float(loss.detach().item())}
+    stats = {'sf_dino_kd': float(loss.detach().item())}
+    rel_w = float(cfg.TRAIN.get('sf_dino_rel_w', 0.0))
+    if rel_w > 0.0:
+        # [2026-12-28] Relational / Patch-Affinity KD: khop ma tran tuong dong (H*W, H*W) giua N16 va DINOv3 anh sach
+        s_tok = F.normalize(s_map.flatten(2).transpose(1, 2), dim=-1)   # (B, 256, C_t)
+        t_tok = F.normalize(t_map.flatten(2).transpose(1, 2), dim=-1)   # (B, 256, C_t)
+        s_aff = torch.bmm(s_tok, s_tok.transpose(1, 2))                 # (B, 256, 256)
+        t_aff = torch.bmm(t_tok, t_tok.transpose(1, 2))                 # (B, 256, 256)
+        loss_rel = F.smooth_l1_loss(s_aff, t_aff, beta=0.1)
+        loss = loss + rel_w * loss_rel
+        stats['sf_dino_rel'] = float(loss_rel.detach().item())
+    return loss, stats
 
 
 def _sf_bone_nce_loss(model_output, gt_pose_input, valid_joint):
@@ -1929,7 +1940,8 @@ class Student_Trainer:
               + (f' | jnce: {avg["sf_jnce"]:.3f} (gap {avg["sf_jnce_gap"]:+.3f})' if 'sf_jnce' in avg else '')
               + (f' | if_gate: {avg["if_gate_mean"]:.3f} (vis {avg["if_gate_vis"]:.3f} / occ {avg["if_gate_occ"]:.3f})'
                  if 'if_gate_mean' in avg else '')
-              + (f' | dino_kd: {avg["sf_dino_kd"]:.4f}' if 'sf_dino_kd' in avg else ''))
+              + (f' | dino_kd: {avg["sf_dino_kd"]:.4f}' if 'sf_dino_kd' in avg else '')
+              + (f' | dino_rel: {avg["sf_dino_rel"]:.4f}' if 'sf_dino_rel' in avg else ''))
         if 'sf_res24_deg' in avg:                                                    # [§127]
             nm24 = ('Pelvis', 'L_Hip', 'R_Hip', 'Spine1', 'L_Knee', 'R_Knee', 'Spine2', 'L_Ankle', 'R_Ankle', 'Spine3',
                     'L_Foot', 'R_Foot', 'Neck', 'L_Collar', 'R_Collar', 'Head', 'L_Shoulder', 'R_Shoulder',
