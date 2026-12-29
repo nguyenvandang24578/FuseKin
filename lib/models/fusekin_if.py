@@ -29,7 +29,7 @@ from models.fusekin_sf import (
     CCFF, CleanHyperGCNLayer, FrontSurfHead, N_SURF_PARTS, SFFusionBlock,
     build_smpl_vert_part_id, sine_pos_pts, wp_fit,
 )
-from models.fusekin_v8 import EncLayer, V8Head, rot6d_to_rotmat
+from models.fusekin_v8 import EncLayer, V8Head, rot6d_to_rotmat, sine_pos_2d
 from models.fusekin_v10 import (
     N_JOINT, N_SMPL_TOK, SMPL_MEAN_PARAMS, V10Head, VPOSER_DIM, VPoserDecoder,
     _corrupt_hyp_limbs, _wp_reproj_residual, view_rot_torch,
@@ -224,7 +224,8 @@ class IFHead(nn.Module):
     def __init__(self, dim=256, n_enc=3, n_dec=4, img_ch=2048, f16_ch=1024, vposer_ckpt='',
                  use_cam_bbox=True, proj_grad=True, use_bi_attn=True,
                  drop3d_sample=0.35, drop3d_joint=0.15, rr_corrupt_prob=0.3,
-                 ccff=True, ccff_n32_layer=2, ccff_csp_n=2, front_aux=True, surf_evid=True):
+                 ccff=True, ccff_n32_layer=2, ccff_csp_n=2, front_aux=True, surf_evid=True,
+                 n16_enc_layers=0, hgcn_all=False):
         super().__init__()
         self.dim = int(dim)
         self.n_dec = int(n_dec)
@@ -234,6 +235,8 @@ class IFHead(nn.Module):
         self.ccff_n32_layer = int(ccff_n32_layer)
         self.front_aux = bool(front_aux)
         self.surf_evid = bool(surf_evid)
+        self.n16_enc_layers = int(n16_enc_layers)
+        self.hgcn_all = bool(hgcn_all)
 
         # 1) Nhanh anh da ti le
         self.img_proj = nn.Conv2d(img_ch, dim, 1)
@@ -243,6 +246,8 @@ class IFHead(nn.Module):
         if self.ccff:
             self.ccff_mod = CCFF(dim, c32=512, n=ccff_csp_n)
             self.f32_sampler = F16Sampler(dim)
+        # Global self-attention tren N16 (16x16) sau CCFF, truoc FrontSurfHead / sampler / DINOv3 KD
+        self.n16_enc = nn.ModuleList([EncLayer(dim, ff=dim * 4) for _ in range(self.n16_enc_layers)])
         if self.front_aux:
             self.front_head = FrontSurfHead(dim)
         self.cam_embed = CLIFFCamEmbed(dim) if self.use_cam_bbox else None
@@ -269,9 +274,9 @@ class IFHead(nn.Module):
             SFFusionBlock(dim, use_bi_attn=use_bi_attn, dist_bias=False, smpl_in_fusion=True)
             for _ in range(self.n_dec)
         ])
-        # Chi bat HyperGCN o L0 va L3 (nhu SF-lean: L1-L2 khong can nhieu lop HyperGCN)
+        # Chi bat HyperGCN o L0 va L3 (mac dinh), hoac ca L0..L3 khi hgcn_all=True de cap nhat body_tok moi tang
         self.hgcn_layers = nn.ModuleList([
-            CleanHyperGCNLayer(dim) if (i == 0 or i == self.n_dec - 1) else None
+            CleanHyperGCNLayer(dim) if (self.hgcn_all or i == 0 or i == self.n_dec - 1) else None
             for i in range(self.n_dec)
         ])
 
@@ -319,7 +324,7 @@ class IFHead(nn.Module):
                 nn.init.normal_(h_mod[-1].weight, std=1e-3)
                 nn.init.zeros_(h_mod[-1].bias)
 
-        for m in list(self.img_enc) + [b.joint_from_img for b in self.fusion_blocks]:
+        for m in list(self.img_enc) + list(self.n16_enc) + [b.joint_from_img for b in self.fusion_blocks]:
             for p in m.parameters():
                 if p.dim() > 1:
                     nn.init.xavier_uniform_(p)
@@ -389,6 +394,14 @@ class IFHead(nn.Module):
             n8, n16, f32_feat = self.ccff_mod(mem2d.transpose(1, 2).reshape(B, D, h, w), f16_feat, f32)
             mem2d = n8.flatten(2).transpose(1, 2).to(mem2d.dtype)
             f16_feat = n16.to(f16_feat.dtype)
+
+        if len(self.n16_enc) > 0:
+            _, _, h16, w16 = f16_feat.shape
+            t16 = f16_feat.flatten(2).transpose(1, 2)
+            pos16 = sine_pos_2d(h16, w16, D, t16.device, t16.dtype)[None]
+            for enc16 in self.n16_enc:
+                t16 = enc16(t16, pos16)
+            f16_feat = t16.transpose(1, 2).reshape(B, D, h16, w16)
 
         front_vown = front_depth = front_part = front_cat = None
         if self.front_aux:
@@ -652,11 +665,14 @@ class IFNet(nn.Module):
             ccff_csp_n=int(cfg.MODEL.get('sf_ccff_csp_n', 2)),
             front_aux=bool(cfg.MODEL.get('sf_front_aux', True)),
             surf_evid=bool(cfg.MODEL.get('if_surf_evid', False)),
+            n16_enc_layers=int(cfg.MODEL.get('if_n16_enc_layers', 0)),
+            hgcn_all=bool(cfg.MODEL.get('if_hgcn_all', False)),
         )
         n_par = sum(p.numel() for p in self.smpl_model.parameters() if p.requires_grad) / 1e6
         print(f'===> FuseKin IF-Gate (Image-First + Occlusion-Gated Prior + Cascade SMPL): '
               f'dim {cfg.MODEL.v11_dim} | enc {cfg.MODEL.v11_enc_layers} | dec {cfg.MODEL.v11_dec_layers} | '
               f'ccff {self.ccff}/L{cfg.MODEL.get("sf_ccff_n32_layer", 2)} | '
+              f'n16_enc {int(cfg.MODEL.get("if_n16_enc_layers", 0))} | hgcn_all {bool(cfg.MODEL.get("if_hgcn_all", False))} | '
               f'front_aux {cfg.MODEL.get("sf_front_aux", True)} | surf_evid {cfg.MODEL.get("if_surf_evid", False)} | '
               f'bi_attn {cfg.MODEL.get("v11_bi_attn", False)} | '
               f'corrupt_p {cfg.MODEL.get("v11_rr_corrupt_prob", 0.3)} | '
