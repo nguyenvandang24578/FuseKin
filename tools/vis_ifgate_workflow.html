@@ -1,0 +1,418 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Luồng FuseKin IF-Gate</title>
+<meta name="claude:search" content="Trang 3D tương tác về kiến trúc và luồng dữ liệu của FuseKin IF-Gate, so sánh bản cũ dùng ImgLifter rời với bản đề xuất Internal 3D Joint (1D depth bins 64 mức). Có animation luồng forward, inspector từng khối, khung xương H36M-17, biểu đồ độ sâu và bản đồ N16.">
+<!-- Mo truc tiep tren trinh duyet; can mang de tai Three.js tu CDN. Khong dung module nen chay duoc qua file:// -->
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light;--bg:#f7f7f4;--scene:#dfe3df;--ink:#16191c;--mut:#565d60;--line:#c5cac5;--img:#0f5c6e;--feat:#2a8296;--froz:#666d72;--dec:#24292e;--smpl:#8a5a12;--train:#7a4b86;--new:#d3261a}
+*{box-sizing:border-box;min-width:0}
+html,body{height:100%}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 "Be Vietnam Pro",system-ui,"Segoe UI",sans-serif}
+button,select,input{font:inherit;color:inherit}
+button{min-height:40px;padding:0 14px;border:1px solid var(--ink);background:#fff;cursor:pointer}
+button:hover{background:#eceee9}
+button[aria-pressed=true]{background:var(--ink);color:#fff}
+:focus-visible{outline:3px solid var(--feat);outline-offset:2px}
+.app{display:grid;grid-template-columns:minmax(0,1fr) 372px;grid-template-rows:auto minmax(0,1fr) auto;height:100%}
+header{grid-column:1/-1;display:flex;flex-wrap:wrap;gap:10px 24px;align-items:center;padding:12px 18px;border-bottom:1px solid var(--ink)}
+h1{font-size:24px;line-height:1.1;margin:0;font-weight:700}
+h2{font-size:15px;margin:0;font-weight:700}
+.seg{display:flex;flex-wrap:wrap}.seg button+button{margin-left:-1px}
+#mode button{min-height:44px;font-weight:600}
+#mode button[data-m=new][aria-pressed=true]{background:var(--new);border-color:var(--new)}
+.stage{position:relative;background:var(--scene);overflow:hidden;min-height:340px}
+.stage canvas{display:block;touch-action:none}
+#err{position:absolute;inset:0;display:none;place-content:center;text-align:center;padding:24px}
+.tools{position:absolute;left:12px;right:12px;top:12px;display:flex;flex-wrap:wrap;gap:8px;justify-content:space-between;pointer-events:none}
+.tools>*{pointer-events:auto}
+.play{position:absolute;left:0;right:0;bottom:0;background:#fff;border-top:1px solid var(--ink);padding:7px 14px;display:grid;grid-template-columns:auto auto auto minmax(0,1.5fr) minmax(0,1fr);gap:6px 8px;align-items:center}
+.play p{margin:0;font-size:14px;line-height:1.4}
+#play{min-width:84px;font-weight:600}
+#seek{width:100%;margin:0;accent-color:var(--ink);height:18px}
+#tip{position:absolute;pointer-events:none;background:var(--ink);color:#fff;padding:4px 9px;font-size:13px;display:none;max-width:280px;z-index:3}
+aside{grid-row:2/4;grid-column:2;border-left:1px solid var(--ink);overflow:auto;padding:16px 18px 28px;background:#fff}
+aside h2{font-size:20px;line-height:1.2;overflow-wrap:anywhere}
+aside h3{font-size:14px;margin:16px 0 4px;font-weight:700}
+aside p,aside ul{margin:6px 0}aside ul{padding-left:18px}aside li{margin:3px 0}
+aside label{font-size:13px;color:var(--mut);display:block;margin-bottom:4px}
+#pick{width:100%;min-height:44px;padding:0 8px;background:#fff;border:1px solid var(--ink);margin-bottom:14px;font-size:16px}
+.tags{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0}
+.tag{font-size:13px;font-weight:600;padding:2px 8px;color:#fff;background:var(--ink)}
+.tag.t{background:var(--train)}.tag.n{background:var(--new)}.tag.f{background:var(--froz)}
+code{font:13px/1.45 ui-monospace,Consolas,monospace;overflow-wrap:anywhere}
+.io{list-style:none;padding:0!important}.io li{border-top:1px solid var(--line);padding:5px 0}
+.warn{border:1px solid var(--new);padding:9px 11px;margin-top:14px;font-size:14px}
+.key{display:grid;grid-template-columns:1fr 1fr;gap:4px 10px;font-size:13px}.key i{display:inline-block;width:12px;height:12px;margin-right:6px;vertical-align:-1px}
+table{border-collapse:collapse;width:100%;font-size:13px;line-height:1.4}td,th{text-align:left;vertical-align:top;border-top:1px solid var(--line);padding:6px 8px 6px 0}
+.wid{grid-column:1;display:grid;grid-template-columns:.8fr 1.25fr .95fr;border-top:1px solid var(--ink);background:#fff}
+.w{padding:10px 14px 12px;border-right:1px solid var(--line)}.w:last-child{border:0}
+.w.on{box-shadow:inset 0 4px 0 var(--new)}
+.w canvas{display:block;width:100%;height:160px;touch-action:none}
+.w small{font-size:13px;color:var(--mut);display:block;line-height:1.35}
+.sl{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:8px;font-size:13px;align-items:center}.sl input{width:100%;accent-color:var(--new);height:24px}
+#sk{cursor:grab}#nm{cursor:move}
+@media(max-width:1180px){.app{grid-template-columns:minmax(0,1fr) 320px}.w{padding-inline:10px}}
+@media(max-width:900px){.app{display:block;height:auto}.stage{height:74vh;min-height:480px}.wid{grid-template-columns:1fr}.w{border-right:0;border-bottom:1px solid var(--line)}aside{border-left:0;border-top:1px solid var(--ink)}#mode{width:100%}#mode button{flex:1;padding:4px 8px}}
+@media(max-width:560px){.play{grid-template-columns:1fr auto auto}.play p,#seek{grid-column:1/-1}.play p{min-height:2.9em}.tools button{padding:0 9px;font-size:13px}.stage{height:82vh}}
+</style>
+</head>
+<body>
+<div class="app">
+<header>
+  <h1>FuseKin IF-Gate</h1>
+  <div class="seg" id="mode" role="group" aria-label="So sánh hai bản">
+    <button data-m="old" aria-pressed="true">Bản cũ: ImgLifter rời</button>
+    <button data-m="new" aria-pressed="false">Đề xuất: Internal 3D Joint</button>
+  </div>
+  <div class="seg" id="phase" role="group" aria-label="Pha chạy">
+    <button data-p="train" aria-pressed="true">Train</button>
+    <button data-p="test" aria-pressed="false">Test</button>
+  </div>
+</header>
+
+<section class="stage" id="stage" aria-label="Sơ đồ 3D">
+  <div class="tools">
+    <div class="seg" id="focus" role="group" aria-label="Phóng tới tầng">
+      <button data-f="-1" aria-pressed="true">Toàn cảnh</button><button data-f="0" aria-pressed="false">L0</button><button data-f="1" aria-pressed="false">L1</button><button data-f="2" aria-pressed="false">L2 - N32</button><button data-f="3" aria-pressed="false">L3</button>
+    </div>
+  </div>
+  <div class="play">
+    <button id="play" aria-pressed="false">Pause</button><button id="prev" aria-label="Bước trước">‹</button><button id="next" aria-label="Bước sau">›</button>
+    <p id="cap"></p>
+    <input id="seek" type="range" min="0" step="1" value="0" aria-label="Bước của luồng forward">
+  </div>
+  <div id="tip"></div>
+  <div id="err"><b>Không tải được Three.js</b><span>Kiểm tra mạng (cdn.jsdelivr.net) hoặc WebGL rồi tải lại trang. Inspector và 3 widget vẫn dùng được.</span></div>
+</section>
+
+<aside><label for="pick">Chọn khối (hoặc bấm trên sơ đồ)</label><select id="pick"></select><div id="insp" aria-live="polite"></div></aside>
+
+<section class="wid" aria-label="Widget minh họa">
+  <div class="w" id="w1"><h2>Khung xương H36M-17</h2><canvas id="sk" aria-label="Khung xương 3D, kéo để xoay, bấm khớp để chọn"></canvas><small id="skt"></small></div>
+  <div class="w" id="w2"><h2 id="bt"></h2><canvas id="bn" aria-label="Phân bố độ sâu của khớp đang chọn"></canvas>
+    <div class="sl"><label for="occ">Thấy rõ</label><input id="occ" type="range" min="0" max="100"><span>Bị che</span></div><small id="bs"></small></div>
+  <div class="w" id="w3"><h2 id="nt"></h2><canvas id="nm" aria-label="Bản đồ V_own 16x16 và 33 điểm đọc, kéo hộp đỏ để che"></canvas><small id="ns"></small></div>
+</section>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/three@0.147.0/build/three.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/three@0.147.0/examples/js/controls/OrbitControls.js"></script>
+<script>
+{
+'use strict';
+const $=s=>document.querySelector(s), $$=s=>[...document.querySelectorAll(s)];
+const C={img:'#0f5c6e',feat:'#2a8296',froz:'#666d72',dec:'#24292e',smpl:'#8a5a12',train:'#7a4b86',neu:'#d3261a'};
+const S={mode:'old',phase:'train',focus:-1,sel:null,step:0,t:0,play:!matchMedia('(prefers-reduced-motion: reduce)').matches};
+
+/* ===== Hang so lay tu code ===== */
+// img_lifter.py: H36M_BONES (cha, con); refiner2d.py: H36M_NAMES
+const BONES=[[0,1],[1,2],[2,3],[0,4],[4,5],[5,6],[0,7],[7,8],[8,9],[9,10],[8,11],[11,12],[12,13],[8,14],[14,15],[15,16]];
+const NAMES=['Pelvis','R_Hip','R_Knee','R_Ankle','L_Hip','L_Knee','L_Ankle','Torso','Neck','Nose','Head_top','L_Shoulder','L_Elbow','L_Wrist','R_Shoulder','R_Elbow','R_Wrist'];
+// config.py: v3_depth_bins = 64, v3_depth_range = 1.0
+const NB=64, R=1;
+
+/* ===== Noi dung inspector ===== */
+const IF='lib/models/fusekin_if.py',SF='lib/models/fusekin_sf.py',V11='lib/models/fusekin_v11.py',BASE='lib/core/base.py';
+// I[id] = [ten, class/ham, file, vao[], ra[], vai tro, {t: chi train, n: de xuat, f: dong bang, w: luu y}]
+const fixed={
+in2d:['2D đầu vào + cam_bbox','inputs của IFNet.forward',IF,['17 khớp 2D: GT + PoseFix khi train; OpenPose / Higher-HRNet khi test'],['op_xy (B,17,2)','op_mask (B,17,1)','cam_bbox (B,3)'],'Khớp 2D đi vào Refiner2D, vào heatmap của backbone và vào bước khởi tạo token. cam_bbox là vị trí khung cắt trong ảnh gốc (kiểu CLIFF).',{}],
+img:['Ảnh 256×256','image',IF,['crop người đích'],['(B,3,256,256)'],'Ảnh sạch đi vào Refiner2D và DINOv3. Khi train, chỉ backbone của Student thấy ảnh đã dán che.',{}],
+occ:['occ_paste 0.35','_batch_occ_paste',V11,['image (B,3,256,256)','p2, op_mask','prob = 0.35'],['img_bb (B,3,256,256)','op_mask đã giấu bớt khớp','occ_frac16 (B,1,16,16)'],'Dán một hộp ảnh (cạnh 20–44%) lấy từ mẫu kế tiếp trong batch. Chạy sau Refiner2D và lifter nên hai mô hình đó vẫn thấy ảnh sạch.',{t:1}],
+bb:['ResNet-50 + heat_fuse','ResNetBackbone','lib/models/backbones/resnet.py',['ảnh (B,3,256,256)','heatmap (B,17,64,64)'],['fmap = layer4 (B,2048,8,8)','f16 = layer3 (B,1024,16,16)','f32 = layer2 (B,512,32,32)'],'Khởi tạo từ SimpleBaseline và train end-to-end. heat_fuse trộn heatmap 2D vào đặc trưng 64 kênh sau maxpool (stride 4).',{}],
+enc:['encode_image','IFHead.encode_image = V11Head.encode_image',V11,['fmap (B,2048,8,8)','f16 (B,1024,16,16)'],['mem2d (B,64,256)','mpos2d (B,64,256)','f16_feat (B,256,16,16)'],'img_proj rồi 3 EncLayer self-attention trên lưới 8×8; f16_proj chỉ hạ kênh cho lưới 16×16.',{}],
+ccff:['CCFF','CCFF',SF,['f5 (B,256,8,8)','f4 (B,256,16,16)','c3 = f32 (B,512,32,32)'],['n8 + f5','n16 + f4','n32'],'Trộn đa mức: đi từ lưới thô xuống mịn, rồi từ mịn lên thô, bằng CSPBlock.',{}],
+n8:['N8: 8×8','n8 → mem2d',SF,['từ CCFF'],['mem2d (B,64,256)'],'64 ô toàn ảnh. Vào L0, rồi được khớp cập nhật ngược (img_from_joint) và truyền tiếp qua từng tầng.',{}],
+n16:['N16: 16×16','n16 → f16_feat (sf_n16 khi train)',SF,['từ CCFF'],['(B,256,16,16)'],'Bản đồ chính: FrontSurfHead, khởi tạo token khớp, điểm đọc của L0 / L1 / L3, và nơi đặt KD DINOv3.',{}],
+n32:['N32: 32×32','n32 → f32_feat',SF,['từ CCFF'],['(B,256,32,32)'],'Bản đồ mịn nhất, chỉ L2 đọc (sf_ccff_n32_layer = 2).',{}],
+front:['FrontSurfHead','FrontSurfHead',SF,['N16 (B,256,16,16)'],['V_own logit (B,1,16,16)','D_front (B,1,16,16) mét','P_part (B,15,16,16)'],'Đoán ô nào thuộc người đích, độ sâu mặt trước, và 15 lớp bộ phận (0 là nền hoặc vật che, 1–14 là bộ phận SMPL). Bản đồ được detach trước khi đưa vào token.',{x:'Train có _sf_front_loss (sf_front_w = 0.4), nhãn tự sinh từ mesh SMPL.'}],
+dino:['DINOv3 ViT-S/16 KD','_sf_dino_kd_loss',BASE,['ảnh sạch (B,3,256,256)','N16 (B,256,16,16)'],['teacher (B,384,16,16)','loss = mean(1 − cosine)'],'Teacher đóng băng dạy N16 qua Conv2d 1×1 (256 → 384), trọng số 0.5. Không có trong mô hình lúc test nên tốn 0 FLOPs.',{t:1,f:1,x:'sf_dino_mask_occ = False: N16 phải khớp đặc trưng ảnh sạch ngay cả ở ô bị dán che.'}],
+};
+const refOld=['Refiner2D','V11Net.lift → load_frozen_refiner',V11,['image sạch','op_xy, op_mask'],['ref_xy (B,17,2)','ref_logb (B,17)','f8 (B,2048,8,8) và fj theo khớp cho lifter'],'Sửa 2D và ước lượng độ tin cậy từng khớp. ref_xy còn được dùng để neo phép chiếu mesh ở mọi tầng.',{f:1}];
+const refNew=[...refOld];refNew[4]=['ref_xy (B,17,2)','ref_logb (B,17)'];refNew[5]='Giữ lại nhưng chỉ lấy 2D. Không còn xuất đặc trưng cho lifter.';
+const lifter=['ImgLifter (diffusion)','ImgLifter.sample + aggregate','lib/models/img_lifter.py',['cond7 (B,17,7) = xy, log_b, det, cam_bbox','fj, f8 từ Refiner2D'],['hyp (B,5,17,3)','lift (B,17,3) = trung bình','std3 (B,17,3), tính trong OcclusionGatedPrior'],'Sinh K = 5 giả thuyết pose 3D bằng S = 2 bước. Kết quả chỉ được bơm một lần, trước L0.',{f:1,x:'Khi train, IFNet thêm _lift_depth_noise_all và nhiễu ở khớp bị dán che; OcclusionGatedPrior làm hỏng chuỗi chi (rr_corrupt 0.3) và drop3d (0.35 / 0.15).'}];
+const prior=['OcclusionGatedPrior','OcclusionGatedPrior',IF,['N16 lấy mẫu tại xy0','V_own, D_front, P_part tại xy0','lift, hyp, ref_xy, ref_logb','op_xy, op_mask, cam_j'],['joint_tok (B,17,256)','xy0 (B,17,2)','g_j (B,17,1)'],'Cổng che khuất g_j quyết định mượn bao nhiêu từ prior 3D: joint_tok = init_norm(tok_img + g_j · tok_3d).',{x:'tok_img = đặc trưng N16 + emb2d + bằng chứng bề mặt + joint_id + cam_j. JRE chấm r3D và r2D trong khối này.'}];
+const init=['Khởi tạo Image-First','Thay OcclusionGatedPrior (chưa có tên class)','chưa code',['N16 lấy mẫu tại xy0','V_own, D_front, P_part','op_xy, op_mask, ref_xy, ref_logb'],['joint_tok (B,17,256) = init_norm(tok_img)','xy0 (B,17,2)'],'Token khớp chỉ từ ảnh và 2D. Không còn tok_3d, cổng g_j và JRE.',{n:1,w:'JRE hiện cấp r2D cho emb2d và cho phép trộn xy0 = α·xy_det + (1−α)·ref_xy. Bỏ JRE thì cần chọn α khác, ví dụ dựa trên ref_logb.'}];
+const outN=['Mesh cuối','result = layer_outs[-1]',IF,['đầu ra của L3'],['smpl_mesh_cam (B,6890,3)','ctx_3d (B,17,3): khớp H36M-17 của mesh','refine_history: L0–L2, chỉ khi train'],'Mesh báo kết quả trên 14 khớp qua dataset.evaluate.',{}];
+
+const hasG=i=>i===0||i===3;
+function layerInfo(i,nw){
+  const src=i===2?'N32':'N16',L='L'+i;
+  const o={
+  ['fus'+i]:[L+' SFFusionBlock','SFFusionBlock',SF,['query: 3 smpl_tok + 17 joint_tok (B,20,256)',`key: 64 ô N8 + 33 điểm ${src} (B,97,256)`,i===0?(nw?'qpos_3d từ init_j17':'qpos_3d từ init_j17 (pose trung bình SMPL)'):nw?`qpos_3d từ J17_pred.detach() của L${i-1} (Đề xuất)`:`qpos_3d từ khớp mesh của L${i-1}`],['smpl_tok (B,3,256)','joint_tok (B,17,256)','mem2d (B,64,256) đã cập nhật'],`Self-attention giữa 20 token, rồi cross-attention đọc ảnh. 33 điểm gồm 17 khớp và 16 trung điểm xương, lấy từ ${src}.`,i?{x:'Trước khối này, joint_tok được cộng V_own · surf_step_mlp([xy, D_front, P_part]) tại điểm chiếu mới.'}:{}],
+  ['j3d'+i]:[L+' InternalJ3DHead','InternalJ3DHead (chưa code)','chưa code',['joint_tok (B,17,256)'],['depth_logits (B,17,64)','z_exp, z_std (B,17)','J17_pred (B,17,3)'],'Tự đoán 17 khớp 3D ở mỗi tầng. Trục z là phân loại 1D trên 64 bin trong [−1 m, +1 m] so với Pelvis, không dùng 3D Volume 8×8×8.',{n:1,x:'J17_pred bơm có gradient vào h_root, h_pose, h_shape. Bản .detach() làm qpos_3d cho tầng sau. _depth_loss đã có sẵn trong base.py (CE mềm, σ = 1 bin) nhưng IFHead hiện không xuất depth_logits.',w:'Cần chốt thêm: cách đoán x, y (mét). Ngoài ra, J17_pred và khớp của mesh là hai khung xương riêng, nên phải theo dõi độ lệch ctx → mesh từng gặp ở SF-lean.'}],
+  ['upd'+i]:[L+' Cập nhật cộng dồn','delta_root / delta_z / delta_shape / delta_cam',IF,['smpl_tok, joint_tok',`body_tok (B,5,256)${hasG(i)?'':' cũ, lấy từ L0'}`,...(nw?['J17_pred có gradient (Đề xuất)']:[])],['R_root (B,3,3) = R_root · dR','vposer_z (B,32) += dz','shape (B,10) += dβ','cam (B,3) += dcam'],'Mỗi tầng chỉ sửa thêm một chút trên kết quả của tầng trước, không đoán lại từ đầu.',nw?{n:1,x:'Chỉ phần nhận J17_pred là mới; các head delta giữ như code hiện tại.'}:{}],
+  ['vp'+i]:[L+' VPoser','VPoserDecoder','lib/models/fusekin_v10.py',['vposer_z (B,32)'],['body_aa (B,23,3)'],'Giải mã mã ẩn thành góc xoay cơ thể hợp lý. Trọng số đóng băng nhưng gradient vẫn đi qua về vposer_z.',{f:1}],
+  ['smpl'+i]:[L+' SMPL Mesh','smpl_from_aa_v10','lib/models/fusekin_v10.py',['aa (B,24,3) = root + body','shape (B,10)','cam (B,3)'],['smpl_mesh_cam (B,6890,3)','j17 (B,17,3) = J_regressor H36M × mesh'],'Dựng mesh ngay tại tầng này. Mỗi tầng đều được giám sát khi train.',{}],
+  ['proj'+i]:[L+' project_mesh_wp','IFHead.project_mesh_wp + read_pts33',IF,['mesh của tầng này','ref_xy, trọng số từ ref_logb'],['xy (B,17,2)','33 điểm (B,33,2) ở đầu tầng sau'],i<3?'Chiếu 17 khớp của mesh về ảnh, neo tỉ lệ và vị trí theo ref_xy, thêm 16 trung điểm xương làm điểm đọc cho tầng sau.':'Vẫn được gọi ở L3 nhưng không còn tầng sau; xy chỉ dùng cho log reprojection khi train.',{x:'Hàm chạy trong torch.no_grad() nên không truyền gradient.'}]};
+  if(hasG(i))o['hg'+i]=[L+' CleanHyperGCNLayer','CleanHyperGCNLayer',SF,['joint_tok (B,17,256)'],['joint_tok (B,17,256)','body_tok (B,5,256)'],'Khớp trao đổi theo 16 xương, 5 chuỗi chi (thân, tay P, tay T, chân P, chân T) và 6 cặp đối xứng.',{x:i===0?'body_tok của L0 còn được L1 và L2 dùng lại, vì hai tầng đó không có HyperGCN (if_hgcn_all = False).':''}];
+  if(!nw)delete o['j3d'+i];
+  return o;
+}
+function info(){
+  const nw=S.mode==='new',o={in2d:fixed.in2d,img:fixed.img,refi:nw?refNew:refOld};
+  if(!nw)o.lift=lifter;
+  if(S.phase==='train'){o.occ=fixed.occ;o.dino=fixed.dino}
+  for(const k of['bb','enc','ccff','n8','n16','n32','front'])o[k]=fixed[k];
+  o.prior=nw?init:prior;
+  for(let i=0;i<4;i++){const l=layerInfo(i,nw);for(const k of['fus','hg','j3d','upd','vp','smpl','proj'])if(l[k+i])o[k+i]=l[k+i]}
+  o.out=outN;return o;
+}
+let INFO=info();
+
+/* ===== Vi tri khoi (x phai, z ve phia nguoi xem) ===== */
+const LX=[-10,.6,11.2,21.8],LZ={fus:-2.6,hg:0,j3d:2.6,upd:5.2,vp:7.8,smpl:10.4,proj:13};
+const POS={in2d:[-22,-20.6],img:[-22,-16],occ:[-12,-16],bb:[-2,-16],enc:[8,-16],ccff:[18,-16],dino:[28.5,-16],
+  refi:[-22,-10],lift:[-12,-10],n32:[-1,-10],n8:[8.8,-10],n16:[18.6,-10],front:[28.5,-10],prior:[-22,-2.6],out:[32.4,10.4]};
+const pos=id=>{const m=id.match(/^(fus|hg|j3d|upd|vp|smpl|proj)(\d)$/);return m?[LX[+m[2]],LZ[m[1]]]:POS[id]};
+const layerOf=id=>{const m=id.match(/^(?:fus|hg|j3d|upd|vp|smpl|proj)(\d)$/);return m?+m[1]:-1};
+const SUB={in2d:'17 khớp · cam_bbox',img:'(B,3,256,256)',occ:'chỉ train',bb:'layer2 / 3 / 4',enc:'3 EncLayer trên 8×8',ccff:'trộn 3 mức',dino:'chỉ train · 0 FLOPs khi test',refi:'đóng băng',lift:'đóng băng · K=5, S=2',n8:'(B,256,8,8)',n16:'(B,256,16,16)',n32:'(B,256,32,32) · L2 đọc',front:'V_own · D_front · P_part',out:'6890 đỉnh'};
+const subOf=id=>{const i=layerOf(id);if(id==='prior')return S.mode==='new'?'(Đề xuất) tok_img':'tok_img + g_j · tok_3d';if(i<0)return SUB[id];const k=id.slice(0,-1);
+  return{fus:`đọc N8 + 33 điểm ${i===2?'N32':'N16'}`,hg:'17 khớp ↔ 5 chuỗi chi',j3d:'(Đề xuất) 64 bin độ sâu 1D',upd:S.mode==='new'?'(Đề xuất) + J17_pred':'R_root · z · β · cam',vp:'đóng băng',smpl:'6890 đỉnh',proj:i<3?'→ 33 điểm tầng sau':'chỉ để log'}[k]};
+const colOf=id=>{const k=id.replace(/\d$/,''),x=INFO[id][6];if(k==='n'||/^n\d/.test(id))return C.feat;if(x.t)return C.train;if(k==='j3d'||(x.n&&k==='prior'))return C.neu;if(x.f)return C.froz;
+  if(['fus','hg','upd','proj','prior'].includes(k))return C.dec;if(k==='smpl'||id==='out')return C.smpl;return C.img};
+
+/* ===== Buoc forward: [chu thich, khoi sang, canh [tu, den, kieu]] ; kieu d = net dut, r = de xuat ===== */
+function flow(){
+  const nw=S.mode==='new',tr=S.phase==='train',s=[];
+  s.push(['Refiner2D nhận ảnh sạch và khớp 2D.',['img','in2d','refi'],[['img','refi'],['in2d','refi']]]);
+  if(!nw)s.push(['ImgLifter sinh 5 giả thuyết pose 3D từ kết quả của Refiner2D.',['refi','lift'],[['refi','lift']]]);
+  s.push(tr?['Dán che ảnh, rồi đưa ảnh và heatmap 2D vào ResNet-50.',['img','occ','bb'],[['img','occ'],['occ','bb'],['in2d','bb']]]
+           :['Ảnh và heatmap 2D vào ResNet-50.',['img','in2d','bb'],[['img','bb'],['in2d','bb']]]);
+  s.push(['Mã hóa ảnh: self-attention trên lưới 8×8.',['bb','enc'],[['bb','enc']]]);
+  s.push(['CCFF trộn ba mức và xuất N8, N16, N32.',['ccff','n8','n16','n32'],[['enc','ccff'],['bb','ccff'],['ccff','n8'],['ccff','n16'],['ccff','n32']]]);
+  s.push(['FrontSurfHead đọc N16: đâu là người đích, mặt trước sâu bao nhiêu.',['n16','front'],[['n16','front']]]);
+  s.push(nw?['Khởi tạo token khớp chỉ từ ảnh và 2D (Đề xuất).',['prior'],[['n16','prior'],['front','prior'],['refi','prior'],['in2d','prior']]]
+           :['Khởi tạo token khớp; cổng g_j bơm prior 3D một lần duy nhất.',['prior','lift'],[['n16','prior'],['front','prior'],['refi','prior'],['in2d','prior'],['lift','prior']]]);
+  for(let i=0;i<4;i++){const g=hasG(i),f='fus'+i,last=g?'hg'+i:f,src=i===2?'n32':'n16';
+    const e=[[src,f]];
+    if(i===0)e.push(['prior',f],['n8',f]);
+    else{e.push([hasG(i-1)?'hg'+(i-1):'fus'+(i-1),f],['proj'+(i-1),f],['front',f]);if(nw)e.push(['j3d'+(i-1),f,'r']);else e.push(['smpl'+(i-1),f])}
+    s.push([`L${i}: token đọc ${i?'N8 đã cập nhật':'N8'} và 33 điểm trên ${src.toUpperCase()}.`,[f,src],e]);
+    if(g)s.push([`L${i}: HyperGCN cho các khớp trao đổi theo xương và chuỗi chi.`,['hg'+i],[[f,'hg'+i]]]);
+    if(nw)s.push([`L${i}: InternalJ3DHead tự đoán 17 khớp 3D bằng 64 bin độ sâu 1D (Đề xuất).`,['j3d'+i],[[last,'j3d'+i,'r']]]);
+    const u=[[last,'upd'+i]];if(nw)u.push(['j3d'+i,'upd'+i,'r']);if(i)u.push(['upd'+(i-1),'upd'+i]);if(i===1||i===2)u.push(['hg0','upd'+i]);
+    s.push([`L${i}: cộng dồn R_root, vposer_z, shape, cam.${i===1||i===2?' body_tok lấy lại từ L0.':''}`,['upd'+i],u]);
+    s.push([`L${i}: VPoser giải mã dáng, SMPL dựng mesh.`,['vp'+i,'smpl'+i],[['upd'+i,'vp'+i],['vp'+i,'smpl'+i]]]);
+    s.push(i<3?[`L${i}: chiếu mesh về ảnh để lấy điểm đọc cho L${i+1}.`,['proj'+i],[['smpl'+i,'proj'+i]]]
+              :['L3: mesh cuối cùng.',['smpl3','out','proj3'],[['smpl3','out'],['smpl3','proj3']]]);
+  }
+  if(tr)s.push(['Chỉ khi train: DINOv3 đóng băng dạy N16 qua loss cosine.',['dino','n16'],[['img','dino','d'],['dino','n16','d']]]);
+  return s;
+}
+let FLOW=flow();
+
+/* ===== Canh 3D ===== */
+let T=null;
+const stage=$('#stage'),esc=s=>String(s).replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
+function initGL(){
+  if(!window.THREE||!THREE.OrbitControls)throw Error('three');
+  const ren=new THREE.WebGLRenderer({antialias:true});ren.setPixelRatio(Math.min(devicePixelRatio,2));
+  stage.prepend(ren.domElement);
+  const scene=new THREE.Scene();scene.background=new THREE.Color('#dfe3df');
+  const cam=new THREE.PerspectiveCamera(32,1,1,400),ctl=new THREE.OrbitControls(cam,ren.domElement);
+  ctl.enableDamping=true;ctl.maxPolarAngle=1.45;ctl.minDistance=12;ctl.maxDistance=190;
+  scene.add(new THREE.HemisphereLight('#ffffff','#c9cec9',.74));
+  const sun=new THREE.DirectionalLight('#ffffff',.35);sun.position.set(-20,40,20);scene.add(sun);
+  T={ren,scene,cam,ctl,root:new THREE.Group(),blocks:{},edges:[],goal:null};scene.add(T.root);
+  ctl.addEventListener('start',()=>T.goal=null);
+  const ray=new THREE.Raycaster(),hit=e=>{const r=ren.domElement.getBoundingClientRect();ray.setFromCamera(new THREE.Vector2((e.clientX-r.left)/r.width*2-1,1-(e.clientY-r.top)/r.height*2),cam);
+    const h=ray.intersectObjects(Object.values(T.blocks).map(b=>b.mesh))[0];return h&&h.object.userData.id};
+  let dn=null;
+  ren.domElement.addEventListener('pointerdown',e=>dn=[e.clientX,e.clientY]);
+  ren.domElement.addEventListener('pointerup',e=>{if(dn&&Math.hypot(e.clientX-dn[0],e.clientY-dn[1])<6){const id=hit(e);if(id)select(id)}dn=null});
+  ren.domElement.addEventListener('pointermove',e=>{const id=e.buttons?null:hit(e),t=$('#tip');ren.domElement.style.cursor=id?'pointer':'grab';
+    if(!id)return t.style.display='none';const r=stage.getBoundingClientRect();t.textContent=INFO[id][5];t.style.display='block';
+    t.style.left=Math.max(4,Math.min(e.clientX-r.left+14,r.width-290))+'px';t.style.top=Math.min(e.clientY-r.top+16,r.height-110)+'px'});
+  ren.domElement.addEventListener('pointerleave',()=>$('#tip').style.display='none');
+  const rs=new ResizeObserver(()=>{const w=stage.clientWidth,h=stage.clientHeight-$('.play').offsetHeight;ren.setSize(w,h);cam.aspect=w/h;cam.updateProjectionMatrix();view(true)});rs.observe(stage);rs.observe($('.play'));
+}
+function face(id,col,W,H){
+  const c=document.createElement('canvas'),k=100;c.width=W*k;c.height=H*k;const g=c.getContext('2d');
+  g.fillStyle=col;g.fillRect(0,0,c.width,c.height);
+  let x0=26;const grid={n8:8,n16:16,n32:32}[id];
+  if(grid){const m=c.height-32,q=m/grid;for(let i=0;i<grid;i++)for(let j=0;j<grid;j++){
+      const v=person((j+.5)/grid*2-1,(i+.5)/grid*2-1);g.fillStyle=`rgba(255,255,255,${(.1+.8*v).toFixed(2)})`;g.fillRect(16+j*q,16+i*q,q-Math.min(3,q*.16),q-Math.min(3,q*.16))}
+    x0=m+44}
+  const fit=(t,px,w)=>{do g.font=`${w} ${px}px "Be Vietnam Pro",system-ui,sans-serif`;while(g.measureText(t).width>c.width-x0-18&&(px-=2)>24)};
+  g.fillStyle='#fff';g.textBaseline='middle';const n=INFO[id][0].replace(/ \(diffusion\)/,'');
+  fit(n,86,700);g.fillText(n,x0,c.height*(grid?.36:.36));fit(subOf(id),58,500);g.fillText(subOf(id),x0,c.height*(grid?.66:.77));
+  const t=new THREE.CanvasTexture(c);t.anisotropy=8;return t;
+}
+function build(){
+  if(!T)return;
+  T.root.traverse(o=>{if(o.geometry)o.geometry.dispose();if(o.material)[].concat(o.material).forEach(m=>{m.map&&m.map.dispose();m.dispose()})});
+  T.root.clear();T.blocks={};T.edges=[];
+  // san cua 4 tang
+  LX.forEach((x,i)=>{const m=new THREE.Mesh(new THREE.BoxGeometry(9.7,.25,18.4),new THREE.MeshLambertMaterial({color:i===2?'#b9d3d6':'#cbd1cb',transparent:true}));m.position.set(x,-.75,5.2);m.userData.layer=i;T.root.add(m);(T.floors=T.floors||[])[i]=m});
+  for(const id in INFO){
+    const [x,z]=pos(id),big=/^n\d+$/.test(id),W=8.8,H=big?4:2.1,col=colOf(id),h=/^j3d/.test(id)?1.5:1;
+    const side=new THREE.MeshLambertMaterial({color:new THREE.Color(col).multiplyScalar(.78),transparent:true}),top=new THREE.MeshBasicMaterial({map:face(id,col,W,H),transparent:true});
+    const m=new THREE.Mesh(new THREE.BoxGeometry(W,h,H),[side,side,top,side,side,side]);m.position.set(x,h/2-.5,z);m.userData.id=id;T.root.add(m);
+    const ol=new THREE.LineSegments(new THREE.EdgesGeometry(m.geometry),new THREE.LineBasicMaterial({color:'#ffffff',transparent:true}));m.add(ol);
+    T.blocks[id]={mesh:m,side,top,ol,y:m.position.y,H,W,h};
+  }
+  FLOW.forEach((s,k)=>s[2].forEach(([a,b,ty])=>edge(a,b,ty,k)));
+  paint();
+}
+function edge(a,b,ty,step){
+  const A=T.blocks[a],B=T.blocks[b],p=A.mesh.position,q=B.mesh.position,dx=q.x-p.x,dz=q.z-p.z,d=Math.hypot(dx,dz);
+  // diem ra / vao o canh gan nhau
+  const hz=Math.abs(dx)>7&&Math.abs(dx)>Math.abs(dz)*.6,sg=Math.sign;
+  const s=new THREE.Vector3(p.x+(hz?sg(dx)*A.W/2:sg(dx)*Math.min(3,Math.abs(dx)*.2)),.1,p.z+(hz?0:sg(dz)*A.H/2));
+  const e=new THREE.Vector3(q.x-(hz?sg(dx)*B.W/2:sg(dx)*Math.min(3,Math.abs(dx)*.2)),.1,q.z-(hz?0:sg(dz)*B.H/2));
+  // canh nhay qua khoi khac trong cung mot tang: di men ben phai de khong de len chu
+  if(layerOf(a)>=0&&layerOf(a)===layerOf(b)&&Math.abs(dz)>4&&S.mode==='new'){s.x+=4.1;e.x+=4.1}
+  const len=s.distanceTo(e),up=len<2?.25:len<4?1:Math.min(1.2+len*.2,7);
+  const cv=new THREE.CubicBezierCurve3(s,s.clone().lerp(e,.25).setY(up),s.clone().lerp(e,.75).setY(up),e);
+  const col=ty==='r'?C.neu:ty==='d'?C.train:'#5b6467',mat=new THREE.MeshBasicMaterial({color:col,transparent:true}),g=new THREE.Group();
+  if(ty==='d'){const n=Math.max(6,Math.round(len/1.3));for(let i=0;i<n;i++){const u=i/n,v=u+.55/n,c=new THREE.LineCurve3(cv.getPoint(u),cv.getPoint(v));g.add(new THREE.Mesh(new THREE.TubeGeometry(c,1,.1,6),mat))}}
+  else g.add(new THREE.Mesh(new THREE.TubeGeometry(cv,24,ty==='r'?.11:.07,6),mat));
+  const cone=new THREE.Mesh(new THREE.ConeGeometry(.3,.75,10),mat),tan=cv.getTangent(1);cone.position.copy(e).addScaledVector(tan,-.35);cone.quaternion.setFromUnitVectors(new THREE.Vector3(0,1,0),tan);g.add(cone);
+  const dots=[0,1,2].map(()=>{const m=new THREE.Mesh(new THREE.SphereGeometry(.33,12,8),new THREE.MeshBasicMaterial({color:ty==='r'?C.neu:ty==='d'?C.train:'#0b0d0f'}));m.visible=false;g.add(m);return m});
+  T.root.add(g);T.edges.push({a,b,cv,mat,dots,step,d});
+}
+// Tang dang xem: khoi cua tang + khoi noi truc tiep voi no van ro, con lai mo di
+function paint(){
+  if(!T)return;const f=S.focus,near=new Set();
+  if(f>=0)T.edges.forEach(e=>{if(layerOf(e.a)===f)near.add(e.b);if(layerOf(e.b)===f)near.add(e.a)});
+  const act=new Set(FLOW[S.step][1]);
+  for(const id in T.blocks){const b=T.blocks[id],o=f<0||layerOf(id)===f?1:near.has(id)?.6:.13;b.side.opacity=b.top.opacity=o;
+    b.ol.material.color.set(id===S.sel?'#ffb000':'#ffffff');b.ol.material.opacity=id===S.sel?1:o*.7;b.goalY=b.y+(act.has(id)?.7:0);b.mesh.scale.setScalar(id===S.sel?1.04:1)}
+  T.floors.forEach((m,i)=>m.material.opacity=f<0||f===i?1:.25);
+  T.edges.forEach(e=>{const on=e.step===S.step,inF=f<0||layerOf(e.a)===f||layerOf(e.b)===f,sel=S.sel&&(e.a===S.sel||e.b===S.sel);e.mat.opacity=on||sel?1:!inF?.03:f<0?(e.d>14?.13:.38):.5;e.dots.forEach(d=>d.visible=on)});
+}
+function view(now){
+  if(!T)return;const f=S.focus,a=T.cam.aspect;let c,w,h;
+  if(f<0){c=[5.2,0,-2.4];w=70;h=34}else{c=[LX[f],0,5];w=17;h=20}
+  const t=Math.tan(16*Math.PI/180),D=Math.max(h/2/t,w/2/t/a)*(f<0?.98:1.02)+4,el=f<0?.95:.98;
+  const tg=new THREE.Vector3(...c),p=tg.clone().add(new THREE.Vector3(0,Math.sin(el)*D,Math.cos(el)*D));
+  if(now||matchMedia('(prefers-reduced-motion: reduce)').matches){T.ctl.target.copy(tg);T.cam.position.copy(p);T.goal=null}else T.goal={tg,p};
+}
+
+/* ===== Dieu khien ===== */
+const press=(sel,k,v)=>$$(sel+' button').forEach(b=>b.setAttribute('aria-pressed',b.dataset[k]===String(v)));
+function setStep(k,reset=true){S.step=(k+FLOW.length)%FLOW.length;if(reset)S.t=0;$('#seek').value=S.step;$('#cap').innerHTML=`<b>Bước ${S.step+1}/${FLOW.length}.</b> ${esc(FLOW[S.step][0])}`;paint()}
+function setPlay(v){S.play=v;$('#play').textContent=v?'Pause':'Play';$('#play').setAttribute('aria-pressed',v)}
+function refresh(){
+  INFO=info();FLOW=flow();$('#seek').max=FLOW.length-1;if(S.sel&&!INFO[S.sel])S.sel=null;
+  $('#pick').innerHTML='<option value="">Tổng quan và so sánh</option>'+Object.keys(INFO).map(i=>`<option value="${i}">${esc(INFO[i][0])}${INFO[i][6].n?' (Đề xuất)':''}</option>`).join('');
+  build();setStep(0);select(S.sel);widgets();
+}
+function select(id){
+  S.sel=id||null;$('#pick').value=id||'';$('#insp').innerHTML=id?card(INFO[id]):over();
+  const j=/^j3d/.test(id||'');['#w1','#w2','#w3'].forEach(w=>$(w).classList.toggle('on',j));
+  paint();$('aside').scrollTop=0;
+}
+function card([n,cl,file,inn,out,role,x]){
+  return `<h2>${esc(n)}</h2><div class="tags"><span class="tag ${x.t?'t':''}">${x.t?'Chỉ Train':'Train &amp; Test'}</span>${x.n?'<span class="tag n">(Đề xuất)</span>':''}${x.f?'<span class="tag f">Đóng băng</span>':''}</div>
+  <p>${esc(role)}</p>${x.x?`<p>${esc(x.x)}</p>`:''}<h3>Class / hàm</h3><code>${esc(cl)}</code><h3>File nguồn</h3><code>${esc(file)}</code>
+  <h3>Vào</h3><ul class="io">${inn.map(s=>`<li><code>${esc(s)}</code></li>`).join('')}</ul><h3>Ra</h3><ul class="io">${out.map(s=>`<li><code>${esc(s)}</code></li>`).join('')}</ul>${x.w?`<div class="warn"><b>Cần lưu ý.</b> ${esc(x.w)}</div>`:''}`}
+function over(){
+  const k=[[C.img,'Nhánh ảnh, 2D'],[C.feat,'Bản đồ N8/N16/N32'],[C.froz,'Đóng băng'],[C.dec,'Token và decoder'],[C.smpl,'SMPL'],[C.train,'Chỉ khi train']];if(S.mode==='new')k.push([C.neu,'Đề xuất']);
+  return `<h2>${S.mode==='new'?'Bản đề xuất: 3D đoán ngay trong decoder':'Bản cũ: 3D đến từ lifter rời'}</h2><p>${S.mode==='new'?'Thiết kế này chưa code và chưa có kết quả. Khối màu đỏ là phần mới.':'Theo config/train_ifgate_v1_dinov3.yml. Prior 3D chỉ vào một lần, trước L0.'}</p>
+  <div class="key">${k.map(([c,t])=>`<span><i style="background:${c}"></i>${t}</span>`).join('')}</div>
+  <h3>Hai bản khác nhau ở đâu</h3><table><tr><th></th><th>Bản cũ</th><th>Đề xuất</th></tr>
+  <tr><td>Nguồn 3D</td><td>ImgLifter đóng băng, 5 giả thuyết</td><td>InternalJ3DHead, train cùng mô hình</td></tr>
+  <tr><td>Số lần đưa vào</td><td>1 lần, trước L0</td><td>Mỗi tầng L0–L3</td></tr>
+  <tr><td>Độ sâu</td><td>Tọa độ liên tục</td><td>1D, 64 bin cho mỗi khớp</td></tr>
+  <tr><td>Độ mơ hồ</td><td>std3 của 5 giả thuyết</td><td>z_std của phân bố bin</td></tr>
+  <tr><td>Gradient về nguồn 3D</td><td>Không</td><td>Có</td></tr>
+  <tr><td>Bỏ đi</td><td></td><td>lnoise, rr_corrupt, JRE, cổng g_j</td></tr>
+  <tr><td>qpos_3d tầng sau</td><td>Khớp của mesh</td><td>J17_pred.detach()</td></tr></table>
+  <p>Đề xuất dùng 1D depth bins 64 mức cho 17 khớp, không dùng 3D Volume 8×8×8.</p>`}
+$('#pick').onchange=e=>select(e.target.value);
+$('#mode').onclick=e=>{const m=e.target.dataset.m;if(m){S.mode=m;press('#mode','m',m);refresh()}};
+$('#phase').onclick=e=>{const p=e.target.dataset.p;if(p){S.phase=p;press('#phase','p',p);refresh()}};
+$('#focus').onclick=e=>{const f=e.target.dataset.f;if(f===undefined)return;S.focus=+f;press('#focus','f',f);view();
+  if(S.focus>=0)setStep(FLOW.findIndex(s=>s[1][0]==='fus'+f));paint();widgets()};
+$('#play').onclick=()=>setPlay(!S.play);
+$('#prev').onclick=()=>{setPlay(false);setStep(S.step-1)};$('#next').onclick=()=>{setPlay(false);setStep(S.step+1)};
+$('#seek').oninput=e=>{setPlay(false);setStep(+e.target.value)};
+
+/* ===== Du lieu minh hoa cho 3 widget (KHONG phai dau ra mo hinh) ===== */
+// pose met, goc Pelvis, x phai anh, y xuong, z xa camera
+const P=[[0,0,0],[-.13,.02,.01],[-.17,.45,-.1],[-.18,.88,.05],[.13,.02,-.01],[.2,.45,-.04],[.26,.87,.1],[.01,-.24,.01],[.01,-.5,0],[0,-.6,-.1],[.01,-.72,-.03],[.17,-.46,.02],[.36,-.24,.08],[.3,-.38,-.14],[-.16,-.46,.02],[-.32,-.23,.1],[-.24,-.02,-.1]];
+const P2=P.map(p=>[p[0]*1.05,(p[1]-.08)*1.05]);
+const MID=BONES.map(([a,b])=>[(P2[a][0]+P2[b][0])/2,(P2[a][1]+P2[b][1])/2]);
+function segd(x,y,a,b){const dx=b[0]-a[0],dy=b[1]-a[1],t=Math.max(0,Math.min(1,((x-a[0])*dx+(y-a[1])*dy)/(dx*dx+dy*dy)));return Math.hypot(x-a[0]-t*dx,y-a[1]-t*dy)}
+function person(x,y){let d=9;BONES.forEach(([a,b])=>d=Math.min(d,segd(x,y,P2[a],P2[b])-(a===0||a===7||a===8?.07:.03)));return 1/(1+Math.exp((d-.035)*38))}
+const W={j:16,box:{x:-.62,y:-.32,w:.52,h:.46},occ:Array(17).fill(0),rx:-.12,ry:.55};
+const inBox=(x,y)=>x>W.box.x&&x<W.box.x+W.box.w&&y>W.box.y&&y<W.box.y+W.box.h;
+const fromBox=()=>W.occ=P2.map((p,j)=>j&&inBox(...p)?.85:.06+.04*(j%3)/2);
+function dist(j){ // softmax Gauss tren 64 bin -> z_exp, z_std
+  const sg=.022+.36*W.occ[j]**1.6,c=[...Array(NB)].map((_,i)=>-R+2*R*i/(NB-1));let p=c.map(v=>Math.exp(-((v-P[j][2])**2)/2/sg**2));
+  const s=p.reduce((a,b)=>a+b);p=p.map(v=>v/s);const e=p.reduce((a,v,i)=>a+v*c[i],0);return{c,p,e,sd:Math.sqrt(p.reduce((a,v,i)=>a+v*(c[i]-e)**2,0))}}
+function hyps(j){const sg=.02+.16*W.occ[j]**1.4,o=[-1.25,-.55,.1,.6,1.1].map((v,i)=>v*(i%2===j%2?1:.92));const m=o.reduce((a,b)=>a+b)/5,h=o.map(v=>P[j][2]+(v-m)*sg);const e=h.reduce((a,b)=>a+b)/5;return{h,e,sd:Math.sqrt(h.reduce((a,v)=>a+(v-e)**2,0)/5)}}
+const stat=j=>j===0?{sd:0,e:0}:S.mode==='new'?dist(j):hyps(j);
+const heat=j=>{const u=Math.min(1,stat(j).sd/(S.mode==='new'?.26:.12)),a=[27,117,176],m=[214,160,42],b=[211,38,26],k=u<.5?u*2:u*2-1,[p,q]=u<.5?[a,m]:[m,b];return`rgb(${p.map((v,i)=>Math.round(v+(q[i]-v)*k))})`};
+function ctx(c){const r=Math.min(devicePixelRatio,2),w=c.clientWidth,h=c.clientHeight;if(c.width!==Math.round(w*r)||c.height!==Math.round(h*r)){c.width=Math.round(w*r);c.height=Math.round(h*r)}const g=c.getContext('2d');g.setTransform(r,0,0,r,0,0);g.clearRect(0,0,w,h);g.font='13px "Be Vietnam Pro",system-ui,sans-serif';return[g,w,h]}
+let skP=[];
+function drawSk(){
+  const[g,w,h]=ctx($('#sk')),k=h/1.85,cy=Math.cos(W.ry),sy=Math.sin(W.ry),cx=Math.cos(W.rx),sx=Math.sin(W.rx);
+  skP=P.map(([x,y,z])=>{const X=x*cy+z*sy,Z=-x*sy+z*cy,Y=(y-.08)*cx-Z*sx;return[w/2+X*k,h/2+Y*k,(y-.08)*sx+Z*cx]});
+  g.lineCap='round';g.lineWidth=5;BONES.map(b=>[b,skP[b[0]][2]+skP[b[1]][2]]).sort((a,b)=>b[1]-a[1]).forEach(([[a,b]])=>{const G=g.createLinearGradient(skP[a][0],skP[a][1],skP[b][0],skP[b][1]);G.addColorStop(0,heat(a));G.addColorStop(1,heat(b));g.strokeStyle=G;g.beginPath();g.moveTo(...skP[a].slice(0,2));g.lineTo(...skP[b].slice(0,2));g.stroke()});
+  skP.forEach((p,j)=>{g.beginPath();g.arc(p[0],p[1],j===W.j?8:5.5,0,7);g.fillStyle=heat(j);g.fill();g.lineWidth=j===W.j?3:1.5;g.strokeStyle=j===W.j?'#16191c':'#fff';g.stroke()});
+  const p=skP[W.j],left=p[0]<w/2,t=NAMES[W.j],tw=g.measureText(t).width;g.fillStyle='#16191c';g.fillText(t,Math.max(2,Math.min(w-tw-2,left?p[0]-tw-13:p[0]+13)),p[1]+4);
+  $('#skt').textContent='Kéo để xoay, bấm khớp để chọn. Xanh: tự tin. Đỏ: mơ hồ.';
+}
+function drawBin(){
+  const nw=S.mode==='new',[g,w,h]=ctx($('#bn')),j=W.j,b=h-22,X=z=>12+(z+R)/(2*R)*(w-24);
+  $('#bt').textContent=`Độ sâu của ${NAMES[j]}: ${nw?'64 bin 1D (Đề xuất)':'5 giả thuyết lifter'}`;
+  g.strokeStyle='#16191c';g.lineWidth=1;g.beginPath();g.moveTo(12,b+.5);g.lineTo(w-12,b+.5);g.stroke();g.fillStyle='#565d60';g.textAlign='center';
+  [-1,-.5,0,.5,1].forEach(z=>g.fillText((z>0?'+':z<0?'−':'')+Math.abs(z)+' m',Math.max(20,Math.min(w-22,X(z))),h-5));
+  let e,sd;
+  if(j===0){g.fillText('Pelvis là gốc nên độ sâu luôn bằng 0',w/2,b/2);e=sd=0}
+  else if(nw){const d=dist(j),mx=Math.max(...d.p),bw=(w-24)/NB,H=(b-26)*Math.min(1,.34+.66*Math.sqrt(mx/.5));g.fillStyle=heat(j);d.p.forEach((v,i)=>{const q=v/mx*H;g.fillRect(X(d.c[i])-bw*.41,b-q,bw*.82,q)});({e,sd}=d)}
+  else{const d=hyps(j);g.fillStyle=heat(j);d.h.forEach((z,i)=>{g.beginPath();g.arc(X(z),b-16-i*(b-60)/5,6,0,7);g.fill();g.fillRect(X(z)-.75,b-16-i*(b-60)/5,1.5,16+i*(b-60)/5)});({e,sd}=d)}
+  if(j){const x=X(e);g.strokeStyle='#16191c';g.lineWidth=2;g.setLineDash([5,4]);g.beginPath();g.moveTo(x,20);g.lineTo(x,b);g.stroke();g.setLineDash([]);g.fillStyle='#16191c';g.fillText(`${nw?'z_exp':'lift z'} ${(e*100).toFixed(0).replace('-','−')} cm`,Math.max(48,Math.min(w-48,x)),13)}
+  g.textAlign='left';$('#occ').value=Math.round(W.occ[j]*100);$('#occ').disabled=j===0;
+  $('#bs').textContent=(nw?`z_std ${(sd*100).toFixed(1)} cm. `:`Độ lệch chuẩn ${(sd*100).toFixed(1)} cm, bản cũ không có bin. `)+'Số minh họa, không phải đầu ra mô hình.';
+}
+let nmG=null;
+function drawN(){
+  const l2=S.focus===2,[g,w,h]=ctx($('#nm')),m=Math.min(w,h),ox=(w-m)/2,q=m/16,X=x=>ox+(x+1)/2*m,Y=y=>(y+1)/2*m;nmG={ox,m};
+  $('#nt').textContent=l2?'V_own 16×16, điểm đọc trên N32':'V_own trên N16 và 33 điểm đọc';
+  for(let i=0;i<16;i++)for(let k=0;k<16;k++){const x=(k+.5)/8-1,y=(i+.5)/8-1,o=inBox(x,y),v=o?0:person(x,y);g.fillStyle=o?'#efc3bd':`rgb(${[42,130,150].map((c,n)=>Math.round([233,236,232][n]+(c-[233,236,232][n])*v))})`;g.fillRect(ox+k*q,i*q,q-1,q-1)}
+  if(l2){g.strokeStyle='rgba(22,25,28,.18)';g.lineWidth=.5;for(let i=0;i<=32;i++){g.beginPath();g.moveTo(ox+i*m/32,0);g.lineTo(ox+i*m/32,m);g.moveTo(ox,i*m/32);g.lineTo(ox+m,i*m/32);g.stroke()}}
+  g.strokeStyle='#d3261a';g.lineWidth=2;g.strokeRect(X(W.box.x),Y(W.box.y),W.box.w/2*m,W.box.h/2*m);
+  g.fillStyle='#fff';g.strokeStyle='#16191c';g.lineWidth=1.2;MID.forEach(p=>{g.fillRect(X(p[0])-2.5,Y(p[1])-2.5,5,5);g.strokeRect(X(p[0])-2.5,Y(p[1])-2.5,5,5)});
+  P2.forEach((p,j)=>{g.beginPath();g.arc(X(p[0]),Y(p[1]),j===W.j?5.5:4,0,7);g.fillStyle=heat(j);g.fill();g.stroke()});
+  $('#ns').textContent='Kéo hộp đỏ để che người. Tròn: 17 khớp. Vuông: 16 trung điểm xương.';
+}
+function widgets(){drawSk();drawBin();drawN()}
+function drag(c,start,move,end){let a=null;c.addEventListener('pointerdown',e=>{const r=c.getBoundingClientRect();a={x:e.clientX,y:e.clientY,lx:e.offsetX,ly:e.offsetY,n:0};c.setPointerCapture(e.pointerId);if(start&&start(a)===false)a=null});
+  c.addEventListener('pointermove',e=>{if(!a)return;const dx=e.clientX-a.x,dy=e.clientY-a.y;a.n+=Math.abs(dx)+Math.abs(dy);a.x=e.clientX;a.y=e.clientY;move(dx,dy)});
+  const up=()=>{if(a&&end&&a.n<6)end(a);a=null};c.addEventListener('pointerup',up);c.addEventListener('pointercancel',()=>a=null)}
+drag($('#sk'),null,(dx,dy)=>{W.ry+=dx*.012;W.rx=Math.max(-1.2,Math.min(1.2,W.rx-dy*.01));drawSk()},a=>{let b=-1,d=22;skP.forEach((p,j)=>{const q=Math.hypot(p[0]-a.lx,p[1]-a.ly);if(q<d){d=q;b=j}});if(b>=0){W.j=b;widgets()}});
+drag($('#nm'),null,(dx,dy)=>{const k=2/nmG.m;W.box.x=Math.max(-1,Math.min(1-W.box.w,W.box.x+dx*k));W.box.y=Math.max(-1,Math.min(1-W.box.h,W.box.y+dy*k));fromBox();widgets()});
+$('#occ').oninput=e=>{W.occ[W.j]=e.target.value/100;widgets()};
+const rw=new ResizeObserver(widgets);rw.observe($('.wid'));
+
+/* ===== Chay ===== */
+fromBox();
+try{initGL()}catch(err){T=null;$('#err').style.display='grid'}
+refresh();setPlay(S.play);
+let last=performance.now();
+function tick(now){
+  const dt=Math.min(.05,(now-last)/1000);last=now;
+  if(S.play){S.t+=dt/2.2;if(S.t>=1)setStep(S.step+1)}
+  if(T){
+    for(const id in T.blocks){const b=T.blocks[id];b.mesh.position.y+=(b.goalY-b.mesh.position.y)*Math.min(1,dt*9)}
+    T.edges.forEach(e=>{if(e.step===S.step)e.dots.forEach((d,i)=>d.position.copy(e.cv.getPoint(((S.play?S.t*1.6:.45)+i*.33)%1)))});
+    if(T.goal){const k=Math.min(1,dt*5);T.ctl.target.lerp(T.goal.tg,k);T.cam.position.lerp(T.goal.p,k);if(T.cam.position.distanceTo(T.goal.p)<.05)T.goal=null}
+    T.ctl.update();T.ren.render(T.scene,T.cam);
+  }
+  requestAnimationFrame(tick);
+}
+requestAnimationFrame(tick);
+// Ve lai nhan khi font web tai xong
+if(document.fonts&&document.fonts.load)Promise.all([document.fonts.load('700 40px "Be Vietnam Pro"','Đề xuất'),document.fonts.load('500 40px "Be Vietnam Pro"','Đề xuất')]).then(()=>{build();widgets()}).catch(()=>{});
+}
+</script>
+</body>
+</html>

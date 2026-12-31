@@ -453,6 +453,11 @@ cfg.MODEL.if_drop3d_joint = 0.15    # xac suat drop3d tung khop trong IF-Gate
 cfg.MODEL.if_surf_evid = False      # True: bom bang chung be mat lo ro V_own * MLP([xy, D_front, P_part]) vao joint_tok
 cfg.MODEL.if_n16_enc_layers = 0     # 0 = TAT (giu nguyen hanh vi/ckpt cu); >0 = so EncLayer self-attn tren N16 sau CCFF
 cfg.MODEL.if_hgcn_all = False       # False = chi bat HyperGCN o L0 & L3 (cu); True = bat ca L0..L3 (cap nhat body_tok moi tang)
+cfg.MODEL.if_internal_j3d = False   # True: IFHead tu du doan J17 + 1D depth bins noi bo (bo ImgLifter 3D roi, giu Refiner2D)
+cfg.MODEL.if_internal_j3d_w = 0.5   # trong so SmoothL1 cho J17 noi bo o L0..L3 (chi is_3D == 1 + sup3d_pseudo_skel_w)
+cfg.MODEL.if_internal_zbin_w = 0.2  # trong so CE mem Gauss 1D cho z_logits o L0..L3
+cfg.MODEL.if_internal_zbins = 64    # so bin do sau 1D trong [-zrange, +zrange] met
+cfg.MODEL.if_internal_zrange = 1.0  # pham vi do sau 1D root-relative (met)
 cfg.MODEL.v11_dim = 256
 cfg.MODEL.v11_enc_layers = 3
 cfg.MODEL.v11_dec_layers = 4

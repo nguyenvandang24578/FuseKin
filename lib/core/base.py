@@ -988,6 +988,71 @@ def _depth_loss(model_output, gt_rootrel, valid_joint):
     return loss, float(err)
 
 
+def _if_intj3d_loss(model_output, gt_pose_input, valid_joint, n_valid, n_3d_samples, priv_beta,
+                    valid_ps=None, n_valid_ps=None, n_ps_samples=1.0, ps_skel_w=0.0):
+    """[if_internal_j3d] Giam sat J17 noi bo (SmoothL1) va phan bo do sau 1D z_logits (CE mem Gauss sigma = 1 bin)
+    qua cac tang L0..L3 voi trong so v3_refine_gamma. Bo Pelvis (khop 0 = 0 co dinh) khoi CE do sau 1D."""
+    j3d_all = model_output['if_j3d_int_layers'].float()                             # (B, L, 17, 3)
+    z_logits_all = model_output['if_z_logits_layers'].float()                       # (B, L, 17, bins)
+    B, L, _, bins = z_logits_all.shape
+    gma = float(cfg.MODEL.v3_refine_gamma)
+    R = float(cfg.MODEL.get('if_internal_zrange', 1.0))
+    gt = gt_pose_input.float()
+
+    j_tot, w_sum = j3d_all.new_zeros(()), 0.0
+    for li in range(L):
+        wl = gma ** (L - 1 - li)
+        e17 = F.smooth_l1_loss(j3d_all[:, li], gt, reduction='none', beta=priv_beta).mean(-1)
+        l_i = ((e17 * valid_joint).sum(-1) / n_valid).sum() / n_3d_samples
+        if ps_skel_w > 0.0 and valid_ps is not None:
+            l_ps = ((e17 * valid_ps).sum(-1) / n_valid_ps).sum() / n_ps_samples
+            l_i = l_i + ps_skel_w * l_ps
+        j_tot = j_tot + wl * l_i
+        w_sum += wl
+    loss_j3d = j_tot / max(w_sum, 1e-6)
+
+    centers = torch.linspace(-R, R, bins, device=z_logits_all.device)
+    z_gt = gt[..., 2].clamp(-R, R)
+    width = 2.0 * R / max(bins - 1, 1)
+    sup3d_only = bool(cfg.TRAIN.get('sup3d_mocap_only', False))
+    norm_valid = bool(cfg.TRAIN.get('sup_norm_valid', False))
+    with torch.no_grad():
+        target = torch.softmax(-((centers[None, None] - z_gt[..., None]) / width) ** 2 / 2.0, dim=-1)
+        vz = valid_joint.float().clone()
+        vz[:, 0] = 0.0
+        nvz = vz.sum(-1).clamp_min(1.0)
+        n3_z = ((vz.sum(-1) > 0).float().sum().clamp_min(1.0) if (sup3d_only and norm_valid) else float(B))
+        if ps_skel_w > 0.0 and valid_ps is not None:
+            vz_ps = valid_ps.float().clone()
+            vz_ps[:, 0] = 0.0
+            nvz_ps = vz_ps.sum(-1).clamp_min(1.0)
+            nps_z = ((vz_ps.sum(-1) > 0).float().sum().clamp_min(1.0) if norm_valid else float(B))
+    ce_all = -(target[:, None] * F.log_softmax(z_logits_all, dim=-1)).sum(-1)       # (B, L, 17)
+    z_tot = z_logits_all.new_zeros(())
+    for li in range(L):
+        wl = gma ** (L - 1 - li)
+        ce_i = ce_all[:, li]
+        lz_i = ((ce_i * vz).sum(-1) / nvz).sum() / n3_z
+        if ps_skel_w > 0.0 and valid_ps is not None:
+            lz_ps = ((ce_i * vz_ps).sum(-1) / nvz_ps).sum() / nps_z
+            lz_i = lz_i + ps_skel_w * lz_ps
+        z_tot = z_tot + wl * lz_i
+    loss_zbin = z_tot / max(w_sum, 1e-6)
+
+    with torch.no_grad():
+        denom_z = vz.sum().clamp_min(1.0)
+        err_z_mm = (((j3d_all[:, -1, :, 2] - gt[..., 2]).abs() * vz).sum() / denom_z).item() * 1000.0
+        z_std_last = model_output['if_z_std'].float().squeeze(-1)
+        std_z_mm = ((z_std_last * vz).sum() / denom_z).item() * 1000.0
+    stats = {
+        'intj3d': float(loss_j3d.detach().item()),
+        'intz_ce': float(loss_zbin.detach().item()),
+        'intz_mm': float(err_z_mm),
+        'intz_std': float(std_z_mm),
+    }
+    return loss_j3d, loss_zbin, stats
+
+
 def _noisy_2d(pose2d, mask):
     """[E] Nhieu 2D luc train Student (tren ti le v3_pose2d_noise_prob mau): jitter cac khop hop le
     (std v3_pose2d_noise_std, toa do [-1,1]) + mat khop ngau nhien (v3_pose2d_drop_prob, khong mat pelvis)."""
@@ -1745,6 +1810,18 @@ class Student_Trainer:
                 sf_stats['sf_align_mm'] = float(model_output['sf_align_mm'].float().mean().item())
             if 'if_gate_stats' in model_output:
                 sf_stats.update(model_output['if_gate_stats'])
+            if 'if_j3d_int_layers' in model_output:
+                int_j3d_l, int_zbin_l, int_st = _if_intj3d_loss(
+                    model_output, gt_pose_input, valid_joint, n_valid, n_3d_samples, priv_beta,
+                    valid_ps=valid_ps if ps_skel_w > 0.0 else None,
+                    n_valid_ps=n_valid_ps if ps_skel_w > 0.0 else None,
+                    n_ps_samples=n_ps_samples if ps_skel_w > 0.0 else 1.0,
+                    ps_skel_w=ps_skel_w,
+                )
+                loss = (loss
+                        + float(cfg.MODEL.get('if_internal_j3d_w', 0.5)) * int_j3d_l
+                        + float(cfg.MODEL.get('if_internal_zbin_w', 0.2)) * int_zbin_l)
+                sf_stats.update(int_st)
             # [§127] phat nhe delta 6D cua res24 + goc bu tung khop (do)
             if 'sf_res24_delta' in model_output:
                 r24_reg = (model_output['sf_res24_delta'].float() ** 2).mean()
@@ -1940,6 +2017,8 @@ class Student_Trainer:
               + (f' | jnce: {avg["sf_jnce"]:.3f} (gap {avg["sf_jnce_gap"]:+.3f})' if 'sf_jnce' in avg else '')
               + (f' | if_gate: {avg["if_gate_mean"]:.3f} (vis {avg["if_gate_vis"]:.3f} / occ {avg["if_gate_occ"]:.3f})'
                  if 'if_gate_mean' in avg else '')
+              + (f' | intJ3D: {avg["intj3d"]:.4f}, z {avg["intz_mm"]:.1f}mm (std {avg["intz_std"]:.1f}mm, ce {avg["intz_ce"]:.3f})'
+                 if 'intj3d' in avg else '')
               + (f' | dino_kd: {avg["sf_dino_kd"]:.4f}' if 'sf_dino_kd' in avg else '')
               + (f' | dino_rel: {avg["sf_dino_rel"]:.4f}' if 'sf_dino_rel' in avg else ''))
         if 'sf_res24_deg' in avg:                                                    # [§127]
