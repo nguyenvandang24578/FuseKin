@@ -935,6 +935,12 @@ cfg.IMGLIFT.vit_logb_eps = 0.01          # log_b = -log(max(conf, eps)); khop th
 # ImgLifter v2 (2026-11-19, nguoi dung duyet): lay mau them f16 (1024 kenh, layer3 ResNet-50 cua Refiner) tai toa do
 # xy da sua cua Refiner, noi voi feat_j deconv (256 kenh) -> 1280 kenh. Mac dinh TAT.
 cfg.IMGLIFT.use_f16_feat = False
+# Direct 3D Lifter (2026-12-31, nguoi dung duyet): hoi quy 1 buoc (J17, sigma_3d) thay diffusion T=1000.
+# Tat ca mac dinh TAT de giu nguyen 100% hanh vi / checkpoint ImgLifter cu.
+cfg.IMGLIFT.direct_mode = False
+cfg.IMGLIFT.direct_nll_w = 0.05
+cfg.IMGLIFT.occ_paste_prob = 0.0
+cfg.IMGLIFT.refiner_bb_bn_train = False
 # Tich luy gradient (chung, 2026-11-15): optimizer.step() sau moi grad_accum batch. 1 = nhu cu.
 cfg.IMGLIFT.grad_accum = 1
 

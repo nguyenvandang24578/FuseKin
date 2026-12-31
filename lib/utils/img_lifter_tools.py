@@ -21,17 +21,32 @@ def imglift_arch():
     L = cfg.IMGLIFT
     use_f16 = bool(L.get('use_f16_feat', False))
     fch = int(cfg.REFINE2D.deconv_ch) + (1024 if use_f16 else 0)
-    return {'dim': int(L.embed_dim), 'depth': int(L.depth), 'num_heads': int(L.num_heads),
+    arch = {'dim': int(L.embed_dim), 'depth': int(L.depth), 'num_heads': int(L.num_heads),
             'mlp_ratio': float(L.mlp_ratio), 'drop_path': float(L.drop_path), 'timesteps': int(L.timesteps),
             'scale': float(L.scale), 'feat_j_ch': fch, 'num_ctx': int(L.num_ctx),
             'markov': bool(L.markov_layer), 'markov_gate_b': bool(L.markov_gate_b),
             'markov_iters': int(L.markov_iters), 'markov_gate_positive': bool(L.markov_gate_positive),
             'bone_paper': bool(L.bone_paper), 'markov_msg_norm': bool(L.markov_msg_norm),
             'glob_img': bool(L.get('vit_glob_img', False)), 'use_f16_feat': use_f16}
+    if bool(L.get('direct_mode', False)):
+        arch['direct_mode'] = True
+    return arch
 
 
 def build_img_lifter(arch=None):
     a = dict(arch or imglift_arch())
+    if bool(a.get('direct_mode', False)):
+        from models.direct_lifter import DirectImgLifter
+        return DirectImgLifter(num_joints=17, dim=a['dim'], depth=a['depth'], num_heads=a['num_heads'],
+                               mlp_ratio=a['mlp_ratio'], drop_path=a['drop_path'], feat_j_ch=a['feat_j_ch'],
+                               num_ctx=int(a.get('num_ctx', 0)),
+                               markov=bool(a.get('markov', False)), markov_gate_b=bool(a.get('markov_gate_b', False)),
+                               markov_iters=int(a.get('markov_iters', 0)),
+                               markov_gate_positive=bool(a.get('markov_gate_positive', False)),
+                               bone_paper=bool(a.get('bone_paper', False)),
+                               markov_msg_norm=bool(a.get('markov_msg_norm', False)),
+                               glob_img=bool(a.get('glob_img', False)),
+                               use_f16_feat=bool(a.get('use_f16_feat', False)))
     return ImgLifter(num_joints=17, dim=a['dim'], depth=a['depth'], num_heads=a['num_heads'],
                      mlp_ratio=a['mlp_ratio'], drop_path=a['drop_path'], timesteps=a['timesteps'],
                      scale=a['scale'], feat_j_ch=a['feat_j_ch'], num_ctx=int(a.get('num_ctx', 0)),   # ckpt cu: 0
@@ -50,9 +65,11 @@ def load_img_lifter(path, dev):
     arch = ck['imglift_arch']
     cfg.IMGLIFT.use_f16_feat = bool(arch.get('use_f16_feat', False))
     cfg.IMGLIFT.vit_glob_img = bool(arch.get('glob_img', False))
+    cfg.IMGLIFT.direct_mode = bool(arch.get('direct_mode', False))
     model = build_img_lifter(arch)
     model.load_state_dict(ck['model_state'], strict=True)
-    print(f'===> Nap ImgLifter {path} (epoch {ck.get("epoch")}, refiner {ck.get("refiner_ckpt")})')
+    kind = 'DirectImgLifter' if cfg.IMGLIFT.direct_mode else 'ImgLifter'
+    print(f'===> Nap {kind} {path} (epoch {ck.get("epoch")}, refiner {ck.get("refiner_ckpt")})')
     return model.to(dev).eval(), ck
 
 
@@ -125,14 +142,16 @@ def refiner_inputs(refiner, img, j2, jm, n_points=17):
     return xy, out['log_b'].float()[:, :n_points], out['f8'].float(), fj
 
 
-def refiner_inputs_train(refiner, img, j2, jm, n_points=17):
+def refiner_inputs_train(refiner, img, j2, jm, n_points=17, return_feat_j_grad=False):
     """Nhu refiner_inputs nhung CO gradient (IMGLIFT.refiner_finetune, 2026-11-12). Tra xy, log_b, f8, feat_j, out.
     xy, log_b detach (2D do loss 2D cua Refiner dinh nghia); f8 giu gradient -> loss 3D cua lifter day backbone;
-    feat_j von detach trong Refiner. out = dict output day du cua Refiner (de tinh loss 2D)."""
-    out = refiner(img, j2 * (jm > 0).unsqueeze(-1).float(), jm.unsqueeze(-1), return_feats=True)
+    return_feat_j_grad=True -> lay feat_j_grad (co grad ve deconv/backbone) thay vi feat_j detach."""
+    out = refiner(img, j2 * (jm > 0).unsqueeze(-1).float(), jm.unsqueeze(-1),
+                  return_feats=True, return_feat_j_grad=return_feat_j_grad)
     assert out['xy'].shape[1] >= n_points, f'Refiner chi co {out["xy"].shape[1]} diem, ImgLifter can {n_points}'
     xy = out['xy'].float()[:, :n_points].detach()
-    fj = _maybe_cat_f16(out, xy, out['feat_j'].float()[:, :n_points])
+    fj_key = 'feat_j_grad' if return_feat_j_grad else 'feat_j'
+    fj = _maybe_cat_f16(out, xy, out[fj_key].float()[:, :n_points])
     return xy, out['log_b'].float()[:, :n_points].detach(), out['f8'].float(), fj, out
 
 
@@ -190,13 +209,22 @@ def eval_img_lifter(lifter, refiner, loader, dev, regressor, K=10, S=4, eta=1.0,
     cur = {'jm': None}                                                      # mask detector cua batch hien tai
     hm = torch.tensor([cfg.output_hm_shape[2], cfg.output_hm_shape[1]], dtype=torch.float32, device=dev)
 
-    def add(name, pred, gt17, g2=None, gin=None):
-        e = (torch.norm(pred - gt17, dim=-1).mean(-1) * 1000).cpu().numpy()
+    def add(name, pred, gt17, g2=None, gin=None, log_sig=None):
+        diff = pred - gt17
+        e = (torch.norm(diff, dim=-1).mean(-1) * 1000).cpu().numpy()
         p = pa_errors(pred, gt17).cpu().numpy()
-        acc.setdefault(name, {'mpjpe': [], 'pa': [], 'reproj': [], 'miss': [0.0, 0], 'vis': [0.0, 0]})
+        exy = (torch.norm(diff[:, 1:, :2], dim=-1).mean(-1) * 1000).cpu().numpy()
+        ez = (diff[:, 1:, 2].abs().mean(-1) * 1000).cpu().numpy()
+        acc.setdefault(name, {'mpjpe': [], 'pa': [], 'reproj': [], 'xy': [], 'z': [], 'sig': [], 'ae': [],
+                              'miss': [0.0, 0], 'vis': [0.0, 0]})
         acc[name]['mpjpe'].append(e)
         acc[name]['pa'].append(p)
-        ej = torch.norm(pred - gt17, dim=-1) * 1000                         # (B,17) mm, tach khop detector sot / co
+        acc[name]['xy'].append(exy)
+        acc[name]['z'].append(ez)
+        if log_sig is not None:
+            acc[name]['sig'].append(torch.exp(log_sig[:, 1:]).reshape(-1).cpu().numpy())
+            acc[name]['ae'].append(diff[:, 1:].abs().reshape(-1).cpu().numpy())
+        ej = torch.norm(diff, dim=-1) * 1000                                # (B,17) mm, tach khop detector sot / co
         miss = cur['jm'] <= 0
         acc[name]['miss'][0] += float(ej[miss].sum()); acc[name]['miss'][1] += int(miss.sum())
         acc[name]['vis'][0] += float(ej[~miss].sum()); acc[name]['vis'][1] += int((~miss).sum())
@@ -241,43 +269,62 @@ def eval_img_lifter(lifter, refiner, loader, dev, regressor, K=10, S=4, eta=1.0,
         if ablate_img:
             f8, fj = torch.zeros_like(f8), torch.zeros_like(fj)
         cond7 = ImgLifter.make_cond7(xy, log_b, lifter_det(jm, nc), cam)
-        gen = torch.Generator(device=dev)
-        gen.manual_seed(int(seed) + bi)                                     # nhieu co dinh -> lap lai duoc
-        hyp = lifter.sample(cond7, fj, f8, K=K, S=S, eta=eta, generator=gen)   # (B,K,17,3)
-        add('mean', aggregate(hyp, xy, log_b, 'mean'), gt17, g2, gin)
-        add('jpma', aggregate(hyp, xy, log_b, 'jpma', jpma_max_b), gt17, g2, gin)
-        if g2 is not None:                                                  # tung gia thuyet le (truoc khi gop)
-            add('hyp_don_le', hyp[:, 0], gt17, g2, gin)
-        if K > 1:                                                           # oracle: gia thuyet gan GT nhat (CHI do tiem nang)
-            e_k = torch.norm(hyp - gt17[:, None], dim=-1).mean(-1)          # (B,K)
-            best = hyp[torch.arange(B, device=dev), e_k.argmin(1)]
-            add('oracle_minK', best, gt17, g2, gin)
+        if getattr(lifter, 'direct_mode', False):
+            pred, log_sig = lifter(cond7, fj, f8, return_sigma=True)
+            add('mean', pred, gt17, g2, gin, log_sig=log_sig)
+        else:
+            gen = torch.Generator(device=dev)
+            gen.manual_seed(int(seed) + bi)                                 # nhieu co dinh -> lap lai duoc
+            hyp = lifter.sample(cond7, fj, f8, K=K, S=S, eta=eta, generator=gen)   # (B,K,17,3)
+            add('mean', aggregate(hyp, xy, log_b, 'mean'), gt17, g2, gin)
+            add('jpma', aggregate(hyp, xy, log_b, 'jpma', jpma_max_b), gt17, g2, gin)
+            if g2 is not None:                                              # tung gia thuyet le (truoc khi gop)
+                add('hyp_don_le', hyp[:, 0], gt17, g2, gin)
+            if K > 1:                                                       # oracle: gia thuyet gan GT nhat (CHI do tiem nang)
+                e_k = torch.norm(hyp - gt17[:, None], dim=-1).mean(-1)      # (B,K)
+                best = hyp[torch.arange(B, device=dev), e_k.argmin(1)]
+                add('oracle_minK', best, gt17, g2, gin)
         if old_lifter is not None:
             add('old_lifter_op', diff_lift(old_lifter, j2, jm.unsqueeze(-1), cam), gt17, g2, gin)
         seen += B
 
     def summ(v):
-        d = {'mpjpe17': float(np.concatenate(v['mpjpe']).mean()), 'pa_mpjpe17': float(np.concatenate(v['pa']).mean())}
+        d = {'mpjpe17': float(np.concatenate(v['mpjpe']).mean()),
+             'pa_mpjpe17': float(np.concatenate(v['pa']).mean()),
+             'err_xy': float(np.concatenate(v['xy']).mean()),
+             'err_z': float(np.concatenate(v['z']).mean())}
         if v['reproj']:
             d['reproj_px'] = float(np.concatenate(v['reproj']).mean())
+        if v['sig']:
+            sa = np.concatenate(v['sig'])
+            ae = np.concatenate(v['ae'])
+            std_s, std_a = float(sa.std()), float(ae.std())
+            d['sig_mm'] = float(sa.mean() * 1000.0)
+            d['corr_sig'] = float(((sa - sa.mean()) * (ae - ae.mean())).mean() / (std_s * std_a + 1e-8))
         d['mpjpe_miss'] = v['miss'][0] / max(v['miss'][1], 1)               # khop detector sot (thuong bi che)
         d['mpjpe_vis'] = v['vis'][0] / max(v['vis'][1], 1)
         d['miss_ratio'] = v['miss'][1] / max(v['miss'][1] + v['vis'][1], 1)
         return d
-    return {'n': seen, 'K': K, 'S': S, 'ablate_img': bool(ablate_img), 'n_skip_invalid': n_skip,
+    eff_k = 1 if getattr(lifter, 'direct_mode', False) else K
+    eff_s = 1 if getattr(lifter, 'direct_mode', False) else S
+    return {'n': seen, 'K': eff_k, 'S': eff_s, 'ablate_img': bool(ablate_img), 'n_skip_invalid': n_skip,
             'sd': sd_enc is not None, 'ablate_sd': bool(ablate_sd and sd_enc is not None),
+            'direct_mode': bool(getattr(lifter, 'direct_mode', False)),
             'res': {k: summ(v) for k, v in acc.items()}}
 
 
 def format_eval(name, r):
-    s = f'[{name}] n={r["n"]} K={r["K"]} S={r["S"]}' + (f' | bo {r["n_skip_invalid"]} mau is_valid_fit=0'
-                                                          if r.get('n_skip_invalid') else '') + (' | ABLATE anh (f8, feat_j = 0)' if r['ablate_img'] else '') + (
+    s = f'[{name}] n={r["n"]} K={r["K"]} S={r["S"]}' + (' | DIRECT' if r.get('direct_mode') else '') + (
+        f' | bo {r["n_skip_invalid"]} mau is_valid_fit=0' if r.get('n_skip_invalid') else '') + (
+        ' | ABLATE anh (f8, feat_j = 0)' if r['ablate_img'] else '') + (
         (' | f8 = SD' + (' | ABLATE SD (f8 = 0, giu feat_j)' if r.get('ablate_sd') else '')) if r.get('sd') else '')
     lines = [s]
     for k, v in r['res'].items():
+        xz = f' | xy/z {v["err_xy"]:5.1f}/{v["err_z"]:5.1f}' if 'err_xy' in v else ''
+        sg = f' | sig {v["sig_mm"]:4.1f}mm (r={v["corr_sig"]:.2f})' if 'corr_sig' in v else ''
         rp = f' | lech 2D {v["reproj_px"]:5.2f} px' if 'reproj_px' in v else ''
         ms = (f' | khop sot {v["mpjpe_miss"]:6.2f} / co {v["mpjpe_vis"]:6.2f}' if 'mpjpe_miss' in v else '')
-        lines.append(f'  {k:<14} MPJPE17 {v["mpjpe17"]:7.2f} | PA {v["pa_mpjpe17"]:6.2f}{rp}{ms}')
+        lines.append(f'  {k:<14} MPJPE17 {v["mpjpe17"]:7.2f} | PA {v["pa_mpjpe17"]:6.2f}{xz}{sg}{rp}{ms}')
     if any('reproj_px' in v for v in r['res'].values()):
         lines.append('  (lech 2D: fit scale + dich toi uu tu XY pose 3D sang GT 2D mesh, px crop 256; gt3d_san = muc san '
                      'do chieu phoi canh)')

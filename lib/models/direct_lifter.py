@@ -1,0 +1,164 @@
+"""
+lib/models/direct_lifter.py -- Direct 3D Pose + Uncertainty Lifter (2026-12-31, nguoi dung duyet):
+  Hoi quy truc tiep 1 buoc (J17, sigma_3d) thay vi diffusion T=1000 K x S:
+    - 100% gradient don vao pose cuoi (+ bone / angle) -> khong loang qua 1000 muc nhieu t.
+    - Tai su dung MarkovLayer, bone_angle_losses tu img_lifter va sine_pos_2d tu fusekin_v8.
+    - Head log_sigma doc h_17.detach() + Laplace NLL co dinh trong so (khong qua AWL) de do bat dinh
+      khong keo lech pose hay backbone.
+"""
+import torch
+import torch.nn as nn
+
+from models.diff_lifter import Mlp
+from models.fusekin_v8 import sine_pos_2d
+from models.img_lifter import COND_DIM, MarkovLayer, bone_angle_losses, masked_pose_err, pseudo_sample_w
+
+try:
+    from timm.models.layers import DropPath, trunc_normal_
+except ImportError:
+    from timm.layers import DropPath, trunc_normal_
+
+
+class DirectLifterBlock(nn.Module):
+    """Pre-norm ViT Block: Self-Attn (65 token) -> MarkovLayer (17 khop, cong log_b) -> Cross-Attn f8 -> FFN."""
+
+    def __init__(self, dim, num_heads, mlp_ratio=2.0, drop_path=0.0, markov=False, markov_gate_b=False,
+                 num_joints=17, markov_iters=0, markov_gate_positive=False, markov_msg_norm=False):
+        super().__init__()
+        self.num_joints = num_joints
+        self.norm1 = nn.LayerNorm(dim, eps=1e-6)
+        self.self_attn = nn.MultiheadAttention(dim, num_heads, batch_first=True)
+        if markov:
+            self.norm_m = nn.LayerNorm(dim, eps=1e-6)
+            self.markov = MarkovLayer(dim, num_joints, gate_b=markov_gate_b, iters=markov_iters,
+                                      gate_positive=markov_gate_positive, msg_norm=markov_msg_norm)
+        else:
+            self.markov = None
+        self.norm2 = nn.LayerNorm(dim, eps=1e-6)
+        self.cross_attn = nn.MultiheadAttention(dim, num_heads, batch_first=True)
+        self.norm3 = nn.LayerNorm(dim, eps=1e-6)
+        self.mlp = Mlp(in_features=dim, hidden_features=int(dim * mlp_ratio))
+        self.drop_path = DropPath(drop_path) if drop_path > 0 else nn.Identity()
+
+    def forward(self, x, img_tok, log_b=None):
+        h = self.norm1(x)
+        x = x + self.drop_path(self.self_attn(h, h, h, need_weights=False)[0])
+        if self.markov is not None:
+            J = self.num_joints
+            xj = x[:, :J] + self.drop_path(self.markov(self.norm_m(x[:, :J]), log_b))
+            x = torch.cat([xj, x[:, J:]], dim=1)
+        h = self.norm2(x)
+        x = x + self.drop_path(self.cross_attn(h, img_tok, img_tok, need_weights=False)[0])
+        x = x + self.drop_path(self.mlp(self.norm3(x)))
+        return x
+
+
+class DirectImgLifter(nn.Module):
+    def __init__(self, num_joints=17, dim=256, depth=6, num_heads=8, mlp_ratio=2.0, drop_path=0.1,
+                 img_ch=2048, feat_j_ch=256, num_ctx=0, markov=False, markov_gate_b=False,
+                 markov_iters=0, markov_gate_positive=False, bone_paper=False, markov_msg_norm=False,
+                 glob_img=False, use_f16_feat=False):
+        super().__init__()
+        if int(markov_iters) < 0 or (markov_iters and not markov):
+            raise ValueError('markov_iters > 0 can markov_layer=True; khong dung so am')
+        if markov_gate_positive and not (markov and markov_gate_b):
+            raise ValueError('markov_gate_positive can markov_layer va markov_gate_b')
+        self.direct_mode = True
+        self.num_joints = int(num_joints)
+        self.num_ctx = int(num_ctx)
+        self.bone_paper = bool(bone_paper)
+        self.glob_img = bool(glob_img)
+        self.use_f16_feat = bool(use_f16_feat)
+
+        self.cond_embed = nn.Sequential(nn.Linear(COND_DIM, dim), nn.GELU(), nn.Linear(dim, dim))
+        self.featj_embed = nn.Sequential(nn.LayerNorm(feat_j_ch), nn.Linear(feat_j_ch, dim))
+        if self.glob_img:
+            self.glob_embed = nn.Sequential(nn.LayerNorm(img_ch), nn.Linear(img_ch, dim))
+        self.joint_pos = nn.Parameter(torch.zeros(1, self.num_joints + self.num_ctx, dim))
+        self.img_embed = nn.Sequential(nn.LayerNorm(img_ch), nn.Linear(img_ch, dim))
+
+        dpr = [v.item() for v in torch.linspace(0, drop_path, depth)]
+        self.blocks = nn.ModuleList([
+            DirectLifterBlock(dim, num_heads, mlp_ratio, dpr[i], markov, markov_gate_b,
+                              self.num_joints, markov_iters, markov_gate_positive, markov_msg_norm)
+            for i in range(depth)
+        ])
+        self.final_norm = nn.LayerNorm(dim, eps=1e-6)
+        self.head = nn.Linear(dim, 3)
+        # Head do bat dinh 3D (doc h.detach() -> NLL khong keo pose / backbone)
+        self.sigma_head = nn.Sequential(nn.Linear(dim, dim // 2), nn.GELU(), nn.Linear(dim // 2, 3))
+        trunc_normal_(self.joint_pos, std=0.02)
+
+    def encode_cond(self, cond7, feat_j, f8):
+        P = self.num_joints + self.num_ctx
+        assert cond7.shape[1] == P and feat_j.shape[1] == P, f'can {P} diem dieu kien, nhan {cond7.shape[1]}'
+        c_j = self.cond_embed(cond7) + self.featj_embed(feat_j)
+        if self.glob_img:
+            c_j = c_j + self.glob_embed(f8.mean(dim=(2, 3)))[:, None, :]
+        _, _, h, w = f8.shape
+        img = f8.flatten(2).transpose(1, 2)
+        pos2d = sine_pos_2d(h, w, c_j.shape[-1], img.device, img.dtype)[None]
+        img_tok = self.img_embed(img) + pos2d
+        return c_j, img_tok
+
+    def forward(self, cond7, feat_j, f8, return_sigma=False):
+        J = self.num_joints
+        c_j, img_tok = self.encode_cond(cond7, feat_j, f8)
+        x = c_j + self.joint_pos
+        log_b = cond7[:, :J, 2]
+        for blk in self.blocks:
+            x = blk(x, img_tok, log_b)
+        h = self.final_norm(x[:, :J])
+        pred = self.head(h)
+        pred = pred - pred[:, 0:1, :]
+        if return_sigma:
+            log_sigma = self.sigma_head(h.detach()).clamp(-6.0, 2.0)
+            return pred, log_sigma
+        return pred
+
+    @torch.no_grad()
+    def sample(self, cond7, feat_j, f8, K=1, S=1, eta=1.0, generator=None, return_hidden=False):
+        """Tuong thich giao dien voi ImgLifter: tra (B, 1, 17, 3) met root-relative."""
+        pred = self.forward(cond7, feat_j, f8, return_sigma=False)
+        return pred[:, None]
+
+    def loss(self, pose_3d, cond7, feat_j, f8, valid=None, w_bone=0.0, w_angle=0.0, w_nll=0.05,
+             is3d=None, pseudo_z_w=1.0):
+        B = pose_3d.shape[0]
+        pred, log_sigma = self.forward(cond7, feat_j, f8, return_sigma=True)
+        gt = pose_3d - pose_3d[:, 0:1, :]
+        v = torch.ones(B, device=pose_3d.device) if valid is None else valid.float()
+        vs = v.sum().clamp_min(1.0)
+        err = masked_pose_err(pred, gt, is3d, pseudo_z_w)
+        sw = pseudo_sample_w(is3d, pseudo_z_w)
+        terms = {'mpjpe': (err * v).sum() / vs}
+        total = terms['mpjpe']
+        if w_bone > 0 or w_angle > 0:
+            bone, angle = bone_angle_losses(pred, gt, paper=self.bone_paper)
+            ang_w = v if sw is None else v * sw
+            terms['bone'], terms['angle'] = (bone * v).sum() / vs, (angle * ang_w).sum() / vs
+            total = total + float(w_bone) * terms['bone'] + float(w_angle) * terms['angle']
+        if w_nll > 0:
+            # Laplace NLL tren loi detach, bo Pelvis (khop 0 luon bang 0)
+            abs_e = (pred.detach() - gt).abs()[:, 1:]
+            ls = log_sigma[:, 1:]
+            nll_j = abs_e * torch.exp(-ls) + ls
+            if sw is not None:
+                nll_ps = (nll_j * torch.stack([torch.ones_like(sw), torch.ones_like(sw), sw], -1)[:, None]).mean((1, 2))
+            else:
+                nll_ps = nll_j.mean((1, 2))
+            terms['nll'] = (nll_ps * v).sum() / vs
+            total = total + float(w_nll) * terms['nll']
+        with torch.no_grad():
+            d = (pred - gt)[:, 1:]
+            err_xy = (torch.norm(d[..., :2], dim=-1).mean(-1) * v).sum() / vs * 1000.0
+            err_z = (d[..., 2].abs().mean(-1) * v).sum() / vs * 1000.0
+            sig_mm = (torch.exp(log_sigma[:, 1:]).mean((1, 2)) * v).sum() / vs * 1000.0
+        self.last_terms = {k: float(x.detach()) for k, x in terms.items()}
+        self.last_terms.update({
+            'total': float(total.detach()),
+            'err_xy_mm': float(err_xy),
+            'err_z_mm': float(err_z),
+            'sig_mm': float(sig_mm),
+        })
+        return total, pred, log_sigma

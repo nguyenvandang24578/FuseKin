@@ -55,6 +55,7 @@ assert cfg.IMGLIFT.refiner_ckpt, 'Can IMGLIFT.refiner_ckpt (checkpoint Refiner 2
 import __init_path  # noqa: F401
 from core.base import get_dataloader
 from models.img_lifter import ImgLifter
+from models.fusekin_v11 import _batch_occ_paste
 from utils.jotr_dataset import get_test_dataset
 from utils.img_lifter_tools import (build_img_lifter, imglift_arch, load_frozen_refiner, refiner_inputs,
                                     refiner_inputs_train, lifter_det, eval_img_lifter, format_eval,
@@ -91,11 +92,16 @@ def main():
         f'lr_step={cfg.TRAIN.lr_step} end_epoch={cfg.TRAIN.end_epoch} batch={cfg.TRAIN.batch_size}')
     refiner = load_frozen_refiner(L.refiner_ckpt, DEVICE)
     FT_REF = bool(L.get('refiner_finetune', False))
+    DIRECT = bool(L.get('direct_mode', False))
+    OCC_P = float(L.get('occ_paste_prob', 0.0))
+    BN_TRAIN = bool(L.get('refiner_bb_bn_train', False))
     ema_ref, ref_arch, NUM_DENSE_REF = None, None, 0
     if FT_REF:
-        # Mo khoa Refiner: train() giu BN backbone o eval (bb_bn_eval trong ckpt), head BN train binh thuong
+        # Mo khoa Refiner; neu refiner_bb_bn_train=True thi bat BN backbone train (thich nghi occ_paste / 3D)
         ref_arch = torch.load(L.refiner_ckpt, map_location='cpu', weights_only=False)['refine2d_arch']
         NUM_DENSE_REF = int(ref_arch.get('num_dense', 0))
+        if BN_TRAIN:
+            refiner.bb_bn_eval = False
         for p in refiner.parameters():
             p.requires_grad = True
         refiner.train()
@@ -103,13 +109,17 @@ def main():
         for p in ema_ref.parameters():
             p.requires_grad = False
         log(f'===> Fine-tune Refiner cung lifter: {sum(p.numel() for p in refiner.parameters()) / 1e6:.2f}M tham so, '
-            f'arch {ref_arch}, loss 2D x {float(L.refiner_loss_w)}')
+            f'bb_bn_train={BN_TRAIN}, occ_paste={OCC_P}, arch {ref_arch}, loss 2D x {float(L.refiner_loss_w)}')
     model = build_img_lifter().to(DEVICE)
     ema = copy.deepcopy(model).eval()
     for p in ema.parameters():
         p.requires_grad = False
-    log(f'ImgLifter: {sum(p.numel() for p in model.parameters()) / 1e6:.2f}M tham so')
+    kind = 'DirectImgLifter' if DIRECT else 'ImgLifter'
+    log(f'{kind}: {sum(p.numel() for p in model.parameters()) / 1e6:.2f}M tham so')
     SD = bool(L.get('sd_enable', False))
+    if DIRECT:
+        assert not SD, 'direct_mode chua ho tro sd_enable'
+        assert not L.get('kd_teacher_ckpt', ''), 'direct_mode khong dung KD'
     sd_enc = sd_ema = None
     sd_pairs = []
     if SD:
@@ -176,9 +186,12 @@ def main():
         saved_arch = dict(ck['imglift_arch'])
         for key, default in (('num_ctx', 0), ('markov', False), ('markov_gate_b', False),
                              ('markov_iters', 0), ('markov_gate_positive', False), ('bone_paper', False),
-                             ('markov_msg_norm', False), ('glob_img', False), ('use_f16_feat', False)):
+                             ('markov_msg_norm', False), ('glob_img', False), ('use_f16_feat', False),
+                             ('direct_mode', False)):
             saved_arch.setdefault(key, default)
-        if saved_arch != imglift_arch():
+        cur_arch = imglift_arch()
+        cur_arch.setdefault('direct_mode', False)
+        if saved_arch != cur_arch:
             raise ValueError('YAML khac kien truc/quy uoc Markov cua checkpoint; hay tao run moi')
         model.load_state_dict(ck['raw_model_state'], strict=True)
         ema.load_state_dict(ck['model_state'], strict=True)
@@ -204,10 +217,13 @@ def main():
         ia = dict(ick['imglift_arch'])
         for key, default in (('num_ctx', 0), ('markov', False), ('markov_gate_b', False),
                              ('markov_iters', 0), ('markov_gate_positive', False), ('bone_paper', False),
-                             ('markov_msg_norm', False), ('glob_img', False), ('use_f16_feat', False)):
+                             ('markov_msg_norm', False), ('glob_img', False), ('use_f16_feat', False),
+                             ('direct_mode', False)):
             ia.setdefault(key, default)
-        if ia != imglift_arch():
-            raise ValueError(f'init_ckpt khac kien truc YAML: {ia} vs {imglift_arch()}')
+        cur_arch_i = imglift_arch()
+        cur_arch_i.setdefault('direct_mode', False)
+        if ia != cur_arch_i:
+            raise ValueError(f'init_ckpt khac kien truc YAML: {ia} vs {cur_arch_i}')
         model.load_state_dict(ick['raw_model_state'], strict=True)
         ema.load_state_dict(ick['model_state'], strict=True)
         if FT_REF:
@@ -251,7 +267,8 @@ def main():
         ACC = max(int(L.get('grad_accum', 1)), 1)
         n_iter = len(train_loader)
         run, nb = {'loss_mm': 0.0, 'xy_err_px': 0.0, 'bone': 0.0, 'angle': 0.0, 'total': 0.0,
-                   'ref_loss': 0.0, 'ref_px': 0.0, 'kd': 0.0, 'kd_nce': 0.0, 'kd_f8': 0.0}, 0
+                   'ref_loss': 0.0, 'ref_px': 0.0, 'kd': 0.0, 'kd_nce': 0.0, 'kd_f8': 0.0,
+                   'nll': 0.0, 'err_xy_mm': 0.0, 'err_z_mm': 0.0, 'sig_mm': 0.0}, 0
         pbar = tqdm(train_loader, desc=f'Epoch {epoch}')
         for i, (inputs, targets, meta) in enumerate(pbar):
             img = inputs['img'].to(DEVICE).float()
@@ -269,11 +286,16 @@ def main():
                         f'{int((is3d > 0.5).sum())}/{B} mau mocap (is_3D = 1); pseudo_z_w = {PSEUDO_ZW}')
             drop = (torch.rand_like(jm) < float(L.input_drop_prob)).float() * (jm > 0).float()
             jm_in = jm * (1 - drop)                                               # detector "bo sot"
+            img_in = img
+            if OCC_P > 0.0:
+                img_in, jm_occ, _ = _batch_occ_paste(img, j2, jm_in.unsqueeze(-1), OCC_P)
+                jm_in = jm_occ.squeeze(-1)
             NC = int(L.num_ctx)                                                   # >0: them diem day lam ngu canh
             if FT_REF:
-                xy, log_b, f8, fj, ref_out = refiner_inputs_train(refiner, img, j2, jm_in, 17 + NC)
+                xy, log_b, f8, fj, ref_out = refiner_inputs_train(
+                    refiner, img_in, j2, jm_in, 17 + NC, return_feat_j_grad=DIRECT)
             else:
-                xy, log_b, f8, fj = refiner_inputs(refiner, img, j2, jm_in, 17 + NC)
+                xy, log_b, f8, fj = refiner_inputs(refiner, img_in, j2, jm_in, 17 + NC)
             if float(L.train_xy_noise) > 0:                                       # b: o luoi 64 -> [-1,1] = / 32
                 b = torch.exp(log_b).clamp(max=8.0)                               # chan 8 o (32 px): log_b toi da 6
                 xy = xy + torch.randn_like(xy) * (b / 32.0 * float(L.train_xy_noise)).unsqueeze(-1)
@@ -332,6 +354,10 @@ def main():
                         nce = F.cross_entropy(logits, torch.arange(zs.shape[0], device=DEVICE))
                     loss = loss + float(L.kd_nce_w) * nce
                     run['kd_nce'] += float(nce)
+            elif DIRECT:
+                loss, _, _ = model.loss(gt3d, cond7, fj, f8, valid,
+                                        w_bone=float(L.w_bone), w_angle=float(L.w_angle),
+                                        w_nll=float(L.direct_nll_w), is3d=is3d, pseudo_z_w=PSEUDO_ZW)
             else:
                 loss, _ = model.loss(gt3d, cond7, fj, f8, valid,
                                      w_bone=float(L.w_bone), w_angle=float(L.w_angle),   # 0 = tat (chi MPJPE)
@@ -381,6 +407,10 @@ def main():
             run['loss_mm'] += tm['mpjpe'] * 1000
             run['bone'] += tm.get('bone', 0.0)
             run['angle'] += tm.get('angle', 0.0)
+            run['nll'] += tm.get('nll', 0.0)
+            run['err_xy_mm'] += tm.get('err_xy_mm', 0.0)
+            run['err_z_mm'] += tm.get('err_z_mm', 0.0)
+            run['sig_mm'] += tm.get('sig_mm', 0.0)
             run['total'] += tm['total']
             for k_m in ('n_valid', 'n_pseudo', 's_mocap', 's_pxy', 's_pfull'):   # theo doi mask z
                 run[k_m] = run.get(k_m, 0.0) + tm.get(k_m, 0.0)
@@ -399,6 +429,8 @@ def main():
                f' | w*bone {float(L.w_bone) * run["bone"] / count:.5f}'
                f' | w*angle {float(L.w_angle) * run["angle"] / count:.5f} | total {run["total"] / count:.5f}'
                if float(L.w_bone) > 0 or float(L.w_angle) > 0 else '')
+            + (f' | xy/z {run["err_xy_mm"] / count:.1f}/{run["err_z_mm"] / count:.1f} mm'
+               f' | sig {run["sig_mm"] / count:.1f} mm (nll {run["nll"] / count:.3f})' if DIRECT else '')
             + (f' | Refiner: loss 2D {run["ref_loss"] / count:.4f}, loi {run["ref_px"] / count:.2f} px (target mesh)'
                if FT_REF else '')
             + (f' | KD: mse {run["kd"] / count:.4f} (x kd_w {float(L.kd_w)} = {float(L.kd_w) * run["kd"] / count:.5f})'

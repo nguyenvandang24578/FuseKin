@@ -78,9 +78,10 @@ class Refiner2D(nn.Module):
     def backbone_parameters(self):
         return [p for n, p in self.backbone.named_parameters() if not n.startswith('heat_fuse.')]
 
-    def forward(self, img, pose_2d, joints_mask, return_feats=False):
+    def forward(self, img, pose_2d, joints_mask, return_feats=False, return_feat_j_grad=False):
         """img (B,3,256,256) RGB [0,1]; pose_2d (B,J,2|3) [-1,1]; joints_mask (B,J,1) (0 = khong co khop).
-        return_feats=True: tra them 'f8' (B,2048,8,8) va 'feat_j' (B,J,C) (mac dinh False = nhu cu)."""
+        return_feats=True: tra them 'f8' (B,2048,8,8), 'f16' va 'feat_j' (B,J,C) (mac dinh False = nhu cu).
+        return_feat_j_grad=True: tra them 'feat_j_grad' (co grad ve deconv/backbone; giu 'feat_j' detach cho head unc)."""
         B, J = pose_2d.shape[0], self.num_joints
         p2 = pose_2d[..., :2].float()
         m = (joints_mask.reshape(B, J).float() > 0).float()
@@ -115,6 +116,9 @@ class Refiner2D(nn.Module):
             out['f8'] = f8
             out['f16'] = f16
             out['feat_j'] = feat_j
+            if return_feat_j_grad:
+                # Cho DirectImgLifter: giu prob.detach() (khong keo heatmap qua NLL), mo grad vao deconv/backbone
+                out['feat_j_grad'] = torch.einsum('bjn,bcn->bjc', prob.detach(), x.flatten(2).float())
         return out
 
 
