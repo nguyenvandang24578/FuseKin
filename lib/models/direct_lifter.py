@@ -220,7 +220,7 @@ class DirectImgLifter(nn.Module):
             err_xy = (torch.norm(d[..., :2], dim=-1).mean(-1) * v).sum() / vs * 1000.0
             err_z = (d[..., 2].abs().mean(-1) * v).sum() / vs * 1000.0
             sig_mm = (torch.exp(log_sigma[:, 1:]).mean((1, 2)) * v).sum() / vs * 1000.0
-            zstd_mm = (z_std[:, 1:].mean(-1) * v).sum() / vs * 1000.0 if z_std is not None else 0.0
+            zstd_mm = (z_std[:, 1:].mean((1, 2)) * v).sum() / vs * 1000.0 if z_std is not None else 0.0
         self.last_terms = {k: float(x.detach()) for k, x in terms.items()}
         self.last_terms.update({
             'total': float(total.detach()),
