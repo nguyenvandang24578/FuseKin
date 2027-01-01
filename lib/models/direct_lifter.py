@@ -136,7 +136,9 @@ class DirectImgLifter(nn.Module):
         if w_bone > 0 or w_angle > 0:
             bone, angle = bone_angle_losses(pred, gt, paper=self.bone_paper)
             ang_w = v if sw is None else v * sw
-            terms['bone'], terms['angle'] = (bone * v).sum() / vs, (angle * ang_w).sum() / vs
+            # Che luon bone & angle khoi mau 3D gia (is_3D == 0); khi pseudo_z_w == 1.0 thi ang_w == v (nhu cu)
+            asum = ang_w.sum().clamp_min(1.0)
+            terms['bone'], terms['angle'] = (bone * ang_w).sum() / asum, (angle * ang_w).sum() / asum
             total = total + float(w_bone) * terms['bone'] + float(w_angle) * terms['angle']
         if w_nll > 0:
             # Laplace NLL tren loi detach, bo Pelvis (khop 0 luon bang 0)
