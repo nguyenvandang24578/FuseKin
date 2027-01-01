@@ -187,10 +187,11 @@ def main():
         for key, default in (('num_ctx', 0), ('markov', False), ('markov_gate_b', False),
                              ('markov_iters', 0), ('markov_gate_positive', False), ('bone_paper', False),
                              ('markov_msg_norm', False), ('glob_img', False), ('use_f16_feat', False),
-                             ('direct_mode', False)):
+                             ('direct_mode', False), ('ray_zbin', False)):
             saved_arch.setdefault(key, default)
         cur_arch = imglift_arch()
         cur_arch.setdefault('direct_mode', False)
+        cur_arch.setdefault('ray_zbin', False)
         if saved_arch != cur_arch:
             raise ValueError('YAML khac kien truc/quy uoc Markov cua checkpoint; hay tao run moi')
         model.load_state_dict(ck['raw_model_state'], strict=True)
@@ -218,10 +219,11 @@ def main():
         for key, default in (('num_ctx', 0), ('markov', False), ('markov_gate_b', False),
                              ('markov_iters', 0), ('markov_gate_positive', False), ('bone_paper', False),
                              ('markov_msg_norm', False), ('glob_img', False), ('use_f16_feat', False),
-                             ('direct_mode', False)):
+                             ('direct_mode', False), ('ray_zbin', False)):
             ia.setdefault(key, default)
         cur_arch_i = imglift_arch()
         cur_arch_i.setdefault('direct_mode', False)
+        cur_arch_i.setdefault('ray_zbin', False)
         if ia != cur_arch_i:
             raise ValueError(f'init_ckpt khac kien truc YAML: {ia} vs {cur_arch_i}')
         model.load_state_dict(ick['raw_model_state'], strict=True)
@@ -268,7 +270,8 @@ def main():
         n_iter = len(train_loader)
         run, nb = {'loss_mm': 0.0, 'xy_err_px': 0.0, 'bone': 0.0, 'angle': 0.0, 'total': 0.0,
                    'ref_loss': 0.0, 'ref_px': 0.0, 'kd': 0.0, 'kd_nce': 0.0, 'kd_f8': 0.0,
-                   'nll': 0.0, 'err_xy_mm': 0.0, 'err_z_mm': 0.0, 'sig_mm': 0.0}, 0
+                   'nll': 0.0, 'err_xy_mm': 0.0, 'err_z_mm': 0.0, 'sig_mm': 0.0,
+                   'zbin': 0.0, 'zstd_mm': 0.0}, 0
         pbar = tqdm(train_loader, desc=f'Epoch {epoch}')
         for i, (inputs, targets, meta) in enumerate(pbar):
             img = inputs['img'].to(DEVICE).float()
@@ -357,7 +360,9 @@ def main():
             elif DIRECT:
                 loss, _, _ = model.loss(gt3d, cond7, fj, f8, valid,
                                         w_bone=float(L.w_bone), w_angle=float(L.w_angle),
-                                        w_nll=float(L.direct_nll_w), is3d=is3d, pseudo_z_w=PSEUDO_ZW)
+                                        w_nll=float(L.direct_nll_w),
+                                        w_zbin=float(L.get('direct_zbin_w', 0.2)),
+                                        is3d=is3d, pseudo_z_w=PSEUDO_ZW)
             else:
                 loss, _ = model.loss(gt3d, cond7, fj, f8, valid,
                                      w_bone=float(L.w_bone), w_angle=float(L.w_angle),   # 0 = tat (chi MPJPE)
@@ -411,6 +416,8 @@ def main():
             run['err_xy_mm'] += tm.get('err_xy_mm', 0.0)
             run['err_z_mm'] += tm.get('err_z_mm', 0.0)
             run['sig_mm'] += tm.get('sig_mm', 0.0)
+            run['zbin'] += tm.get('zbin', 0.0)
+            run['zstd_mm'] += tm.get('zstd_mm', 0.0)
             run['total'] += tm['total']
             for k_m in ('n_valid', 'n_pseudo', 's_mocap', 's_pxy', 's_pfull'):   # theo doi mask z
                 run[k_m] = run.get(k_m, 0.0) + tm.get(k_m, 0.0)
@@ -431,6 +438,8 @@ def main():
                if float(L.w_bone) > 0 or float(L.w_angle) > 0 else '')
             + (f' | xy/z {run["err_xy_mm"] / count:.1f}/{run["err_z_mm"] / count:.1f} mm'
                f' | sig {run["sig_mm"] / count:.1f} mm (nll {run["nll"] / count:.3f})' if DIRECT else '')
+            + (f' | zbin ce {run["zbin"] / count:.3f} (zstd {run["zstd_mm"] / count:.1f} mm)'
+               if DIRECT and bool(L.get('direct_ray_zbin', False)) else '')
             + (f' | Refiner: loss 2D {run["ref_loss"] / count:.4f}, loi {run["ref_px"] / count:.2f} px (target mesh)'
                if FT_REF else '')
             + (f' | KD: mse {run["kd"] / count:.4f} (x kd_w {float(L.kd_w)} = {float(L.kd_w) * run["kd"] / count:.5f})'

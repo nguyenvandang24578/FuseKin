@@ -1,0 +1,93 @@
+# =====================================================================
+# train_direct_lifter_no3dpw_128k_occ_zmask_rayzbin.yaml (2027-01-02, nguoi dung duyet)
+#   = train_direct_lifter_no3dpw_128k_occ_zmask.yaml (DirectImgLifter, KHONG dung diffusion, zmask)
+#   + 1 yeu to kien truc: IMGLIFT.direct_ray_zbin: True
+#     - Du doan trong he tia nhin crop: neo (x, y) theo ref_xy * scale_crop + d_xy
+#     - Do sau 1D z_crop bang 64 bin tren [-1, 1] m (CE mem Gauss, chi mau is_3D == 1, bo Pelvis)
+#     - Xoay giai tich view_rot_torch(dx, dy) ve he camera goc
+#     - Giu nguyen zmask (pseudo_z_w: 0.0 -> khong phat Z / bone / angle / nll_z tren COCO / CrowdPose)
+# Chay:
+#   python main/train_img_lifter.py --cfg config/train_direct_lifter_no3dpw_128k_occ_zmask_rayzbin.yaml --exp_name direct_lifter_no3dpw_128k_occ_zmask_rayzbin --gpu 0
+#   python main/eval_img_lifter.py --cfg config/train_direct_lifter_no3dpw_128k_occ_zmask_rayzbin.yaml --ckpt experiment/direct_lifter_no3dpw_128k_occ_zmask_rayzbin/checkpoint/best.pth.tar --sets 3dpw,3dpw-oc,3dpw-pc,3dpw-crowd --ocpc_mode all --gpu 0
+#   python main/eval_img_lifter.py --cfg config/train_direct_lifter_no3dpw_128k_occ_zmask_rayzbin.yaml --ckpt experiment/direct_lifter_no3dpw_128k_occ_zmask_rayzbin/checkpoint/last.pth.tar --sets 3dpw,3dpw-oc,3dpw-pc,3dpw-crowd --ocpc_mode all --gpu 0
+# =====================================================================
+
+update_bbox: True
+DATASET:
+  train_list: ['Human36M', 'MuCo', 'MSCOCO', 'CrowdPose']   # KHONG 3dpw-train (giao thuc JOTR / DPMesh)
+  workers: 8
+  pw3d_2d_source: 'openpose'     # danh gia: OpenPose (3DPW / OC / PC), Higher-HRNet (Crowd)
+  halpe26_conf_thr: 0.3
+  lift_soft_conf: False
+  h36m_2d_source: 'gt_posefix'
+  muco_2d_source: 'gt_posefix'
+  coco_2d_source: 'gt_posefix'
+  crowdpose_2d_source: 'gt_posefix'
+  jotr_strict: True
+  posefix_scale: 1.0       # cung phan bo dau vao voi luc train Refiner
+  posefix_fast: True
+  fusekin_unified: True    # mau train thong nhat 4 bo: anh + 2D + GT 3D tu mesh
+  fix_crowdpose_flip: True # sua bug cap lat CrowdPose
+  drop_raw_smpl_stats: True
+  dense2d_vertex_file: 'config/dense48_fps.json'   # bat buoc khi refiner_finetune: True (nhan 48 diem day)
+
+TRAIN:
+  print_freq: 20
+  batch_size: 64
+  shuffle: True
+  dataset_ratio: [0.25, 0.25, 0.25, 0.25]   # Human36M, MuCo, MSCOCO, CrowdPose
+  samples_per_epoch: 128000                  # 2000 iter / epoch voi batch 64
+  end_epoch: 30
+  lr: 0.0002               # lifter 2e-4 | head Refiner 1e-4 | backbone ResNet-50 1e-4
+  lr_step: [12, 19, 24, 28]
+  lr_factor: 0.5
+  sup3d_mocap_only: True   # bat buoc de is_3D = 0 o MSCOCO / CrowdPose khi dung pseudo_z_w
+
+TEST:
+  batch_size: 64
+  shuffle: False
+
+REFINE2D:
+  deconv_ch: 256           # phai khop Refiner (256 + 1024 F16 = 1280 kenh feat_j)
+  bb_lr_scale: 1.0         # lr_backbone = lr_head_ref * 1.0 = 1e-4 (bang IF-Gate / JOTR)
+
+IMGLIFT:
+  direct_mode: True        # Direct 3D + sigma_3d (1 buoc forward, khong diffusion)
+  direct_nll_w: 0.05       # Laplace NLL co dinh trong so (khong qua AWL; pred detach)
+  direct_ray_zbin: True    # [v2] Ray-Aligned view_rot + neo ref_xy + 64-bin 1D depth Z
+  direct_zbins: 64
+  direct_zrange: 1.0
+  direct_zbin_w: 0.2
+  pseudo_z_w: 0.0          # KHONG phat truc Z / bone / angle / nll_z tren MSCOCO / CrowdPose
+  occ_paste_prob: 0.35     # dan che khuat online trong batch (giong IF-Gate)
+  refiner_bb_bn_train: True  # bat BN backbone train de thich nghi occ_paste + 3D
+  refiner_finetune: True   # mo khoa Refiner2D train cung lifter
+  refiner_lr_scale: 0.5    # lr_head_ref = 0.0002 * 0.5 = 1e-4
+  refiner_loss_w: 1.0
+  refiner_ckpt: 'experiment/refiner2d_dense48_scratch/checkpoint/last.pth.tar'
+  vit_glob_img: True       # vector anh toan cuc TB(f8) -> c_j
+  use_f16_feat: True       # lay mau F16 (1024 kenh) tai xy Refiner noi vao feat_j (1280 kenh)
+  num_ctx: 48              # 48 diem day cua Refiner -> token ngu canh
+  markov_layer: True       # truyen tin theo xuong giua 17 khop, moi block
+  markov_gate_b: True      # cong theo do bat dinh b cua Refiner
+  w_bone: 0.5              # L1 do dai 16 xuong (met)
+  w_angle: 0.1             # (cos goc 2 xuong noi tiep: du doan - GT)^2
+  embed_dim: 256           # gon kieu PMCE, nhanh & giam overfit
+  depth: 6
+  num_heads: 8
+  mlp_ratio: 2.0
+  drop_path: 0.1
+  timesteps: 1000
+  scale: 3.0
+  train_xy_noise: 0.0
+  input_drop_prob: 0.0
+  weight_decay: 0.01
+  ema_decay: 0.999
+  eval_sets: ['3dpw', '3dpw-pc', '3dpw-crowd']
+  eval_max_samples: 3000
+  save_epoch_ckpt: False
+  save_best_set: '3dpw'
+  eval_K: 1
+  eval_S: 1
+  eta: 1.0
+  jpma_max_b: 3.0

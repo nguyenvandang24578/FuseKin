@@ -8,10 +8,14 @@ lib/models/direct_lifter.py -- Direct 3D Pose + Uncertainty Lifter (2026-12-31, 
 """
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from models.diff_lifter import Mlp
 from models.fusekin_v8 import sine_pos_2d
-from models.img_lifter import COND_DIM, MarkovLayer, bone_angle_losses, masked_pose_err, pseudo_sample_w
+from models.fusekin_v10 import view_rot_torch
+from models.img_lifter import (
+    COND_DIM, MarkovLayer, bone_angle_losses, mask_monitor, masked_pose_err, pseudo_sample_w,
+)
 
 try:
     from timm.models.layers import DropPath, trunc_normal_
@@ -57,7 +61,7 @@ class DirectImgLifter(nn.Module):
     def __init__(self, num_joints=17, dim=256, depth=6, num_heads=8, mlp_ratio=2.0, drop_path=0.1,
                  img_ch=2048, feat_j_ch=256, num_ctx=0, markov=False, markov_gate_b=False,
                  markov_iters=0, markov_gate_positive=False, bone_paper=False, markov_msg_norm=False,
-                 glob_img=False, use_f16_feat=False):
+                 glob_img=False, use_f16_feat=False, ray_zbin=False, zbins=64, zrange=1.0):
         super().__init__()
         if int(markov_iters) < 0 or (markov_iters and not markov):
             raise ValueError('markov_iters > 0 can markov_layer=True; khong dung so am')
@@ -69,6 +73,9 @@ class DirectImgLifter(nn.Module):
         self.bone_paper = bool(bone_paper)
         self.glob_img = bool(glob_img)
         self.use_f16_feat = bool(use_f16_feat)
+        self.ray_zbin = bool(ray_zbin)
+        self.zbins = int(zbins)
+        self.zrange = float(zrange)
 
         self.cond_embed = nn.Sequential(nn.Linear(COND_DIM, dim), nn.GELU(), nn.Linear(dim, dim))
         self.featj_embed = nn.Sequential(nn.LayerNorm(feat_j_ch), nn.Linear(feat_j_ch, dim))
@@ -84,7 +91,23 @@ class DirectImgLifter(nn.Module):
             for i in range(depth)
         ])
         self.final_norm = nn.LayerNorm(dim, eps=1e-6)
-        self.head = nn.Linear(dim, 3)
+        if self.ray_zbin:
+            # [v2] Du doan trong he tia nhin crop: neo (x, y) theo ref_xy * scale_crop + d_xy, Z = 64 bin
+            self.scale_head = nn.Linear(dim, 1)
+            nn.init.zeros_(self.scale_head.weight)
+            nn.init.zeros_(self.scale_head.bias)
+            self.head_xy = nn.Linear(dim, 2)
+            nn.init.normal_(self.head_xy.weight, std=1e-2)
+            nn.init.zeros_(self.head_xy.bias)
+            self.z_head = nn.Linear(dim, self.zbins)
+            nn.init.normal_(self.z_head.weight, std=1e-2)
+            nn.init.zeros_(self.z_head.bias)
+            self.register_buffer('centers', torch.linspace(-self.zrange, self.zrange, self.zbins), persistent=False)
+            non_root = torch.ones(1, self.num_joints, 1, dtype=torch.float32)
+            non_root[:, 0, :] = 0.0
+            self.register_buffer('non_root', non_root, persistent=False)
+        else:
+            self.head = nn.Linear(dim, 3)
         # Head do bat dinh 3D (doc h.detach() -> NLL khong keo pose / backbone)
         self.sigma_head = nn.Sequential(nn.Linear(dim, dim // 2), nn.GELU(), nn.Linear(dim // 2, 3))
         trunc_normal_(self.joint_pos, std=0.02)
@@ -101,7 +124,28 @@ class DirectImgLifter(nn.Module):
         img_tok = self.img_embed(img) + pos2d
         return c_j, img_tok
 
-    def forward(self, cond7, feat_j, f8, return_sigma=False):
+    def _decode_ray_zbin(self, h, cond7):
+        J = self.num_joints
+        hf = h.float()
+        ref_xy = cond7[:, :J, 0:2].float()
+        cam_bbox = cond7[:, 0, 4:7].float()
+        # softplus(0.5413) ~ 1.0 m lam moc khoi tao ty le 2D -> met
+        s_crop = F.softplus(self.scale_head(hf[:, 0]) + 0.5413).clamp(0.2, 2.5)[:, None, :]
+        xy_crop = ((ref_xy - ref_xy[:, 0:1]) * s_crop + self.head_xy(hf)) * self.non_root
+
+        z_logits = self.z_head(hf)                                                # (B, 17, zbins)
+        p_z = F.softmax(z_logits, dim=-1)
+        z_exp = (p_z * self.centers[None, None, :]).sum(dim=-1, keepdim=True)
+        z_var = (p_z * (self.centers[None, None, :] - z_exp) ** 2).sum(dim=-1, keepdim=True)
+        z_std = torch.sqrt(z_var.clamp_min(1e-6)) * self.non_root
+        j_crop = torch.cat([xy_crop, z_exp * self.non_root], dim=-1)              # (B, 17, 3)
+
+        r_fwd = view_rot_torch(cam_bbox[:, 0], cam_bbox[:, 1])
+        pred = torch.einsum('bij,bkj->bki', r_fwd, j_crop)
+        pred = pred - pred[:, 0:1, :]
+        return pred, z_logits, z_std
+
+    def forward(self, cond7, feat_j, f8, return_sigma=False, return_zbin=False):
         J = self.num_joints
         c_j, img_tok = self.encode_cond(cond7, feat_j, f8)
         x = c_j + self.joint_pos
@@ -109,10 +153,16 @@ class DirectImgLifter(nn.Module):
         for blk in self.blocks:
             x = blk(x, img_tok, log_b)
         h = self.final_norm(x[:, :J])
-        pred = self.head(h)
-        pred = pred - pred[:, 0:1, :]
+        z_logits = z_std = None
+        if self.ray_zbin:
+            pred, z_logits, z_std = self._decode_ray_zbin(h, cond7)
+        else:
+            pred = self.head(h)
+            pred = pred - pred[:, 0:1, :]
         if return_sigma:
             log_sigma = self.sigma_head(h.detach()).clamp(-6.0, 2.0)
+            if return_zbin:
+                return pred, log_sigma, z_logits, z_std
             return pred, log_sigma
         return pred
 
@@ -123,9 +173,9 @@ class DirectImgLifter(nn.Module):
         return pred[:, None]
 
     def loss(self, pose_3d, cond7, feat_j, f8, valid=None, w_bone=0.0, w_angle=0.0, w_nll=0.05,
-             is3d=None, pseudo_z_w=1.0):
+             w_zbin=0.0, is3d=None, pseudo_z_w=1.0):
         B = pose_3d.shape[0]
-        pred, log_sigma = self.forward(cond7, feat_j, f8, return_sigma=True)
+        pred, log_sigma, z_logits, z_std = self.forward(cond7, feat_j, f8, return_sigma=True, return_zbin=True)
         gt = pose_3d - pose_3d[:, 0:1, :]
         v = torch.ones(B, device=pose_3d.device) if valid is None else valid.float()
         vs = v.sum().clamp_min(1.0)
@@ -140,6 +190,20 @@ class DirectImgLifter(nn.Module):
             asum = ang_w.sum().clamp_min(1.0)
             terms['bone'], terms['angle'] = (bone * ang_w).sum() / asum, (angle * ang_w).sum() / asum
             total = total + float(w_bone) * terms['bone'] + float(w_angle) * terms['angle']
+        if self.ray_zbin and w_zbin > 0:
+            # CE mem Gauss 1D cho z_crop, chi mau mocap (sw = 0 -> khong phat Z gia), bo Pelvis
+            cb = cond7[:, 0, 4:7].float()
+            r_inv = view_rot_torch(-cb[:, 0], -cb[:, 1])
+            gt_crop = torch.einsum('bij,bkj->bki', r_inv, gt.float())
+            R = self.zrange
+            z_gt = gt_crop[..., 2].clamp(-R, R)
+            width = 2.0 * R / max(self.zbins - 1, 1)
+            with torch.no_grad():
+                target = torch.softmax(-((self.centers[None, None] - z_gt[..., None]) / width) ** 2 / 2.0, dim=-1)
+                zw = v if sw is None else v * sw
+            ce = -(target * F.log_softmax(z_logits, dim=-1)).sum(dim=-1)[:, 1:]   # bo Pelvis
+            terms['zbin'] = (ce.mean(-1) * zw).sum() / zw.sum().clamp_min(1.0)
+            total = total + float(w_zbin) * terms['zbin']
         if w_nll > 0:
             # Laplace NLL tren loi detach, bo Pelvis (khop 0 luon bang 0)
             abs_e = (pred.detach() - gt).abs()[:, 1:]
@@ -156,11 +220,15 @@ class DirectImgLifter(nn.Module):
             err_xy = (torch.norm(d[..., :2], dim=-1).mean(-1) * v).sum() / vs * 1000.0
             err_z = (d[..., 2].abs().mean(-1) * v).sum() / vs * 1000.0
             sig_mm = (torch.exp(log_sigma[:, 1:]).mean((1, 2)) * v).sum() / vs * 1000.0
+            zstd_mm = (z_std[:, 1:].mean(-1) * v).sum() / vs * 1000.0 if z_std is not None else 0.0
         self.last_terms = {k: float(x.detach()) for k, x in terms.items()}
         self.last_terms.update({
             'total': float(total.detach()),
             'err_xy_mm': float(err_xy),
             'err_z_mm': float(err_z),
             'sig_mm': float(sig_mm),
+            'zstd_mm': float(zstd_mm),
         })
+        if is3d is not None:
+            self.last_terms.update(mask_monitor(pred.detach(), gt, is3d, v))
         return total, pred, log_sigma

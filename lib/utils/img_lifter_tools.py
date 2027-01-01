@@ -30,6 +30,10 @@ def imglift_arch():
             'glob_img': bool(L.get('vit_glob_img', False)), 'use_f16_feat': use_f16}
     if bool(L.get('direct_mode', False)):
         arch['direct_mode'] = True
+    if bool(L.get('direct_ray_zbin', False)):
+        arch['ray_zbin'] = True
+        arch['zbins'] = int(L.get('direct_zbins', 64))
+        arch['zrange'] = float(L.get('direct_zrange', 1.0))
     return arch
 
 
@@ -46,7 +50,10 @@ def build_img_lifter(arch=None):
                                bone_paper=bool(a.get('bone_paper', False)),
                                markov_msg_norm=bool(a.get('markov_msg_norm', False)),
                                glob_img=bool(a.get('glob_img', False)),
-                               use_f16_feat=bool(a.get('use_f16_feat', False)))
+                               use_f16_feat=bool(a.get('use_f16_feat', False)),
+                               ray_zbin=bool(a.get('ray_zbin', False)),
+                               zbins=int(a.get('zbins', 64)),
+                               zrange=float(a.get('zrange', 1.0)))
     return ImgLifter(num_joints=17, dim=a['dim'], depth=a['depth'], num_heads=a['num_heads'],
                      mlp_ratio=a['mlp_ratio'], drop_path=a['drop_path'], timesteps=a['timesteps'],
                      scale=a['scale'], feat_j_ch=a['feat_j_ch'], num_ctx=int(a.get('num_ctx', 0)),   # ckpt cu: 0
@@ -66,6 +73,10 @@ def load_img_lifter(path, dev):
     cfg.IMGLIFT.use_f16_feat = bool(arch.get('use_f16_feat', False))
     cfg.IMGLIFT.vit_glob_img = bool(arch.get('glob_img', False))
     cfg.IMGLIFT.direct_mode = bool(arch.get('direct_mode', False))
+    cfg.IMGLIFT.direct_ray_zbin = bool(arch.get('ray_zbin', False))
+    if cfg.IMGLIFT.direct_ray_zbin:
+        cfg.IMGLIFT.direct_zbins = int(arch.get('zbins', 64))
+        cfg.IMGLIFT.direct_zrange = float(arch.get('zrange', 1.0))
     model = build_img_lifter(arch)
     model.load_state_dict(ck['model_state'], strict=True)
     kind = 'DirectImgLifter' if cfg.IMGLIFT.direct_mode else 'ImgLifter'

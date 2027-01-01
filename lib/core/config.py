@@ -944,6 +944,10 @@ cfg.IMGLIFT.use_f16_feat = False
 # Tat ca mac dinh TAT de giu nguyen 100% hanh vi / checkpoint ImgLifter cu.
 cfg.IMGLIFT.direct_mode = False
 cfg.IMGLIFT.direct_nll_w = 0.05
+cfg.IMGLIFT.direct_ray_zbin = False
+cfg.IMGLIFT.direct_zbins = 64
+cfg.IMGLIFT.direct_zrange = 1.0
+cfg.IMGLIFT.direct_zbin_w = 0.2
 cfg.IMGLIFT.occ_paste_prob = 0.0
 cfg.IMGLIFT.refiner_bb_bn_train = False
 # Tich luy gradient (chung, 2026-11-15): optimizer.step() sau moi grad_accum batch. 1 = nhu cu.
