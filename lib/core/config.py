@@ -454,6 +454,7 @@ cfg.MODEL.if_surf_evid = False      # True: bom bang chung be mat lo ro V_own * 
 cfg.MODEL.if_n16_enc_layers = 0     # 0 = TAT (giu nguyen hanh vi/ckpt cu); >0 = so EncLayer self-attn tren N16 sau CCFF
 cfg.MODEL.if_hgcn_all = False       # False = chi bat HyperGCN o L0 & L3 (cu); True = bat ca L0..L3 (cap nhat body_tok moi tang)
 cfg.MODEL.if_internal_j3d = False   # True: IFHead tu du doan J17 + 1D depth bins noi bo (bo ImgLifter 3D roi, giu Refiner2D)
+cfg.MODEL.if_lift_geom4 = False     # True: bom hinh hoc xuong (lift_crop, std3, bdir, blen, g) vao h_root/h_pose/h_shape o L0..L3
 cfg.MODEL.if_internal_j3d_w = 0.5   # trong so SmoothL1 cho J17 noi bo o L0..L3 (chi is_3D == 1 + sup3d_pseudo_skel_w)
 cfg.MODEL.if_internal_zbin_w = 0.2  # trong so CE mem Gauss 1D cho z_logits o L0..L3
 cfg.MODEL.if_internal_zbins = 64    # so bin do sau 1D trong [-zrange, +zrange] met

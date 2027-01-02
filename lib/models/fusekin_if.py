@@ -116,7 +116,7 @@ class OcclusionGatedPrior(nn.Module):
         self.init_norm = nn.LayerNorm(dim)
 
     def forward(self, f16_feat, sampler, front_cat, op_xy, op_mask, lift, hyp, ref_xy, ref_logb,
-                cam_bbox, cam_j, is_train=True, keep_s=None):
+                cam_bbox, cam_j, is_train=True, keep_s=None, std3_ext=None):
         B = lift.shape[0]
         dev = lift.device
 
@@ -124,7 +124,10 @@ class OcclusionGatedPrior(nn.Module):
         if is_train and self.rr_corrupt_prob > 0.0:
             lift, hyp = _corrupt_hyp_limbs(hyp, self.rr_corrupt_prob)
         keep3d = self._sample_keep3d(B, dev, torch.float32, is_train, keep_s=keep_s)     # (B, 17, 1)
-        std3 = hyp.float().std(dim=1, unbiased=False) * 10.0                              # (B, 17, 3)
+        if std3_ext is not None:
+            std3 = std3_ext.float()
+        else:
+            std3 = hyp.float().std(dim=1, unbiased=False) * 10.0                          # (B, 17, 3)
 
         # 2) Cham (r3D, r2D)
         vis = (op_mask > 0).float()                                                       # (B, 17, 1)
@@ -204,6 +207,9 @@ class OcclusionGatedPrior(nn.Module):
         aux = {
             'jre_pred': jre_pred,
             'lift_used': lift,
+            'lift_crop': lift_crop,
+            'std3': std3,
+            'g': g,
             'keep3d': keep3d,
             'xy_det': xy_det,
             'vis': vis,
@@ -344,6 +350,53 @@ class InternalJ3DHead(nn.Module):
         return j3d_pred, z_logits, z_std, d_root, d_pose, d_shape
 
 
+class LiftGeom4Injector(nn.Module):
+    """[if_lift_geom4] Bom hinh hoc xuong 3D cua lifter roi (lift_crop, std3, bdir, blen, g)
+    co cong keep3d vao h_root / h_pose / h_shape o ca 4 tang L0..L3 (khoi tao zero-init)."""
+
+    def __init__(self, dim, n_dec=4):
+        super().__init__()
+        self.dim = int(dim)
+        self.n_dec = int(n_dec)
+        self.register_buffer('rd_p', torch.tensor([p for p, _ in H36M_BONES], dtype=torch.long), persistent=False)
+        self.register_buffer('rd_c', torch.tensor([c for _, c in H36M_BONES], dtype=torch.long), persistent=False)
+
+        in_pose = N_JOINT * 3 + N_JOINT * 3 + len(H36M_BONES) * 3 + N_JOINT   # 51 + 51 + 48 + 17 = 167
+        in_blen = len(H36M_BONES)                                             # 16
+        self.to_root = nn.ModuleList([
+            nn.Sequential(nn.LayerNorm(in_pose), nn.Linear(in_pose, dim), nn.GELU(), nn.Linear(dim, dim))
+            for _ in range(self.n_dec)
+        ])
+        self.to_pose = nn.ModuleList([
+            nn.Sequential(nn.LayerNorm(in_pose), nn.Linear(in_pose, dim), nn.GELU(), nn.Linear(dim, dim))
+            for _ in range(self.n_dec)
+        ])
+        self.to_shape = nn.ModuleList([
+            nn.Sequential(nn.LayerNorm(in_blen), nn.Linear(in_blen, dim // 2), nn.GELU(), nn.Linear(dim // 2, dim))
+            for _ in range(self.n_dec)
+        ])
+        for group in (self.to_root, self.to_pose, self.to_shape):
+            for mod in group:
+                nn.init.zeros_(mod[-1].weight)
+                nn.init.zeros_(mod[-1].bias)
+
+    def prepare(self, lift_crop, std3, g, keep3d):
+        k = keep3d.float()
+        lc = lift_crop.float() * k
+        st = std3.float() * k
+        gf = g.float() * k
+        bvec = lift_crop.float()[:, self.rd_c] - lift_crop.float()[:, self.rd_p]
+        blen = torch.sqrt((bvec ** 2).sum(dim=-1, keepdim=True) + 1e-8)
+        bdir = (bvec / blen) * (k[:, self.rd_c] * k[:, self.rd_p])
+        blen_k = blen * (k[:, self.rd_c] * k[:, self.rd_p])
+        feat_pose = torch.cat([lc.flatten(1), st.flatten(1), bdir.flatten(1), gf.flatten(1)], dim=-1)
+        feat_shape = blen_k.flatten(1)
+        return feat_pose, feat_shape
+
+    def step(self, i, feat_pose, feat_shape):
+        return self.to_root[i](feat_pose), self.to_pose[i](feat_pose), self.to_shape[i](feat_shape)
+
+
 class IFHead(nn.Module):
     """IF-Gate Head: img_enc + CCFF + FrontSurfHead + OcclusionGatedPrior + 4-tang Cascade SMPL Decoder."""
     get_camera_trans = V8Head.get_camera_trans
@@ -356,7 +409,8 @@ class IFHead(nn.Module):
                  use_cam_bbox=True, proj_grad=True, use_bi_attn=True,
                  drop3d_sample=0.35, drop3d_joint=0.15, rr_corrupt_prob=0.3,
                  ccff=True, ccff_n32_layer=2, ccff_csp_n=2, front_aux=True, surf_evid=True,
-                 n16_enc_layers=0, hgcn_all=False, internal_j3d=False, zbins=64, zrange=1.0):
+                 n16_enc_layers=0, hgcn_all=False, internal_j3d=False, zbins=64, zrange=1.0,
+                 lift_geom4=False):
         super().__init__()
         self.dim = int(dim)
         self.n_dec = int(n_dec)
@@ -369,6 +423,7 @@ class IFHead(nn.Module):
         self.n16_enc_layers = int(n16_enc_layers)
         self.hgcn_all = bool(hgcn_all)
         self.internal_j3d = bool(internal_j3d)
+        self.lift_geom4 = bool(lift_geom4) and (not self.internal_j3d)
 
         # 1) Nhanh anh da ti le
         self.img_proj = nn.Conv2d(img_ch, dim, 1)
@@ -388,12 +443,14 @@ class IFHead(nn.Module):
         if self.internal_j3d:
             self.prior_stage = ImageFirstInit(dim, surf_evid=surf_evid)
             self.int_j3d_head = InternalJ3DHead(dim, n_dec=self.n_dec, zbins=zbins, zrange=zrange)
+            self.lift_geom4_inj = None
         else:
             self.prior_stage = OcclusionGatedPrior(
                 dim, drop3d_sample=drop3d_sample, drop3d_joint=drop3d_joint,
                 rr_corrupt_prob=rr_corrupt_prob, surf_evid=surf_evid,
             )
             self.int_j3d_head = None
+            self.lift_geom4_inj = LiftGeom4Injector(dim, n_dec=self.n_dec) if self.lift_geom4 else None
         if self.surf_evid and self.front_aux:
             self.surf_step_mlp = nn.Sequential(
                 nn.Linear(2 + 1 + N_SURF_PARTS, dim // 2), nn.LayerNorm(dim // 2), nn.GELU(), nn.Linear(dim // 2, dim),
@@ -518,7 +575,7 @@ class IFHead(nn.Module):
         return self.joint_qpos.weight[None] + self.pos3d_mlp(j17.detach().float())
 
     def forward(self, fmap, f16, op_xy, op_mask, is_train=True, cam_bbox=None,
-                lift=None, hyp=None, ref_xy=None, ref_logb=None, keep_s=None, f32=None):
+                lift=None, hyp=None, ref_xy=None, ref_logb=None, keep_s=None, f32=None, std3_ext=None):
         assert ref_xy is not None and ref_logb is not None
         if not self.internal_j3d:
             assert lift is not None and hyp is not None
@@ -563,11 +620,18 @@ class IFHead(nn.Module):
                 f16_feat, self.f16_sampler, front_cat, op_xy, op_mask, ref_xy, ref_logb, cam_j,
             )
             aux = None
+            lg4_pose = lg4_shape = None
         else:
             joint_tok, xy0, aux = self.prior_stage(
                 f16_feat, self.f16_sampler, front_cat, op_xy, op_mask, lift, hyp, ref_xy, ref_logb,
-                cam_bbox, cam_j, is_train=is_train, keep_s=keep_s,
+                cam_bbox, cam_j, is_train=is_train, keep_s=keep_s, std3_ext=std3_ext,
             )
+            if self.lift_geom4_inj is not None:
+                lg4_pose, lg4_shape = self.lift_geom4_inj.prepare(
+                    aux['lift_crop'], aux['std3'], aux['g'], aux['keep3d'],
+                )
+            else:
+                lg4_pose = lg4_shape = None
 
         # Neo camera ban dau tu phan bo 2D xy0 (khong phu thuoc lift -> van hoat dong khi drop3d)
         xy_mean = xy0.detach().mean(dim=1)                                                # (B, 2)
@@ -630,6 +694,8 @@ class IFHead(nn.Module):
                 j3d_int_layers.append(j3d_int_i)
                 z_logits_layers.append(z_log_i)
                 z_std_last = z_std_i
+            elif self.lift_geom4_inj is not None:
+                d_root3d, d_pose3d, d_shape3d = self.lift_geom4_inj.step(i, lg4_pose, lg4_shape)
 
             pose_tok = smpl_tok[:, 0].float()
             shape_tok = smpl_tok[:, 1].float()
@@ -724,6 +790,24 @@ class IFNet(nn.Module):
         out = self.refiner2d(image, xy_in, m, return_feats=False)
         return out['xy'].float()[:, :N_JOINT], out['log_b'].float()[:, :N_JOINT]
 
+    @torch.no_grad()
+    def lift_direct(self, image, p2, jm, cam_bbox):
+        """[DirectImgLifter] 1 buoc forward lay (lift, hyp, ref_xy, ref_logb, std3_ext)."""
+        from models.img_lifter import ImgLifter
+        from utils.img_lifter_tools import lifter_det, refiner_inputs
+        B = image.shape[0]
+        jm = jm.reshape(B, N_JOINT).float()
+        nc = int(getattr(self.img_lifter, 'num_ctx', 0))
+        xy, log_b, f8, fj = refiner_inputs(self.refiner2d, image, p2[..., :2].float(), jm, N_JOINT + nc)
+        cond7 = ImgLifter.make_cond7(xy, log_b, lifter_det(jm, nc), cam_bbox.float())
+        pred, log_sigma, _, z_std = self.img_lifter(cond7, fj, f8, return_sigma=True, return_zbin=True)
+        lift = pred.float() - pred[:, 0:1].float()
+        if z_std is not None:
+            std3 = torch.cat([torch.exp(log_sigma[..., :2].float()), z_std.float()], dim=-1) * 10.0
+        else:
+            std3 = torch.exp(log_sigma.float()) * 10.0
+        return lift, lift[:, None], xy[:, :N_JOINT], log_b[:, :N_JOINT], std3
+
     def forward(self, image, joints, is_train=True, joints_mask=None, pose_2d=None, cam_bbox=None,
                 joints30=None, joints30_mask=None, jpose=None, vrot_flag=None, lnoise_flag=None):
         assert cam_bbox is not None, "FuseKin IF-Gate can inputs['cam_bbox']"
@@ -734,11 +818,15 @@ class IFNet(nn.Module):
         else:
             m = joints_mask.reshape(B, N_JOINT, 1).float()
 
+        std3_ext = None
         if self.internal_j3d:
             lift = hyp = None
             ref_xy, ref_logb = self.refine2d_only(image, p2, m)
         else:
-            lift, hyp, ref_xy, ref_logb = self.lift(image, p2, m, cam_bbox, jpose)
+            if getattr(self.img_lifter, 'direct_mode', False):
+                lift, hyp, ref_xy, ref_logb, std3_ext = self.lift_direct(image, p2, m, cam_bbox)
+            else:
+                lift, hyp, ref_xy, ref_logb = self.lift(image, p2, m, cam_bbox, jpose)
             if self.training and bool(cfg.MODEL.get('sf_lift_noise_all', False)):
                 PP = _lift_depth_noise_all(
                     torch.cat([lift[:, None], hyp], dim=1), lnoise_flag,
@@ -772,6 +860,8 @@ class IFNet(nn.Module):
                         n_k = n_k - n_k.mean(dim=1, keepdim=True)          # giu nguyen trung binh hyp == lift
                         lift = lift + occ_m * n_sh
                         hyp = hyp + occ_m[:, None] * (n_sh[:, None] + n_k)
+                        if std3_ext is not None:
+                            std3_ext = std3_ext + occ_m * (sc * 5.0 * bump.squeeze(1))
 
         if self.training and self.joint_drop > 0:
             m = m * (torch.rand_like(m) >= self.joint_drop).float()
@@ -781,12 +871,14 @@ class IFNet(nn.Module):
             fmap, _, f16, f32 = self.backbone(img_bb, heatmap=heat, return_f16=True, return_f32=True)
             out = self.smpl_model(fmap, f16, p2[..., :2].float(), m, is_train=is_train,
                                   cam_bbox=cam_bbox.float(),
-                                  lift=lift, hyp=hyp, ref_xy=ref_xy, ref_logb=ref_logb, keep_s=None, f32=f32)
+                                  lift=lift, hyp=hyp, ref_xy=ref_xy, ref_logb=ref_logb, keep_s=None, f32=f32,
+                                  std3_ext=std3_ext)
         else:
             fmap, _, f16 = self.backbone(img_bb, heatmap=heat, return_f16=True)
             out = self.smpl_model(fmap, f16, p2[..., :2].float(), m, is_train=is_train,
                                   cam_bbox=cam_bbox.float(),
-                                  lift=lift, hyp=hyp, ref_xy=ref_xy, ref_logb=ref_logb, keep_s=None)
+                                  lift=lift, hyp=hyp, ref_xy=ref_xy, ref_logb=ref_logb, keep_s=None,
+                                  std3_ext=std3_ext)
         if occ_frac16 is not None:
             out['sf_occ_frac16'] = occ_frac16
         return out
@@ -869,13 +961,14 @@ class IFNet(nn.Module):
             internal_j3d=self.internal_j3d,
             zbins=int(cfg.MODEL.get('if_internal_zbins', 64)),
             zrange=float(cfg.MODEL.get('if_internal_zrange', 1.0)),
+            lift_geom4=bool(cfg.MODEL.get('if_lift_geom4', False)),
         )
         n_par = sum(p.numel() for p in self.smpl_model.parameters() if p.requires_grad) / 1e6
         print(f'===> FuseKin IF-Gate (Image-First + Occlusion-Gated Prior + Cascade SMPL): '
               f'dim {cfg.MODEL.v11_dim} | enc {cfg.MODEL.v11_enc_layers} | dec {cfg.MODEL.v11_dec_layers} | '
               f'ccff {self.ccff}/L{cfg.MODEL.get("sf_ccff_n32_layer", 2)} | '
               f'n16_enc {int(cfg.MODEL.get("if_n16_enc_layers", 0))} | hgcn_all {bool(cfg.MODEL.get("if_hgcn_all", False))} | '
-              f'int_j3d {self.internal_j3d} | '
+              f'int_j3d {self.internal_j3d} | lift_geom4 {bool(cfg.MODEL.get("if_lift_geom4", False))} | '
               f'front_aux {cfg.MODEL.get("sf_front_aux", True)} | surf_evid {cfg.MODEL.get("if_surf_evid", False)} | '
               f'bi_attn {cfg.MODEL.get("v11_bi_attn", False)} | '
               f'corrupt_p {cfg.MODEL.get("v11_rr_corrupt_prob", 0.3)} | '

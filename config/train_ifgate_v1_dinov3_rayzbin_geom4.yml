@@ -1,0 +1,124 @@
+# =====================================================================
+# train_ifgate_v1_dinov3_rayzbin_geom4.yml (2027-01-02, nguoi dung duyet)
+#   = train_ifgate_v1_dinov3.yml (IF-Gate + KD cosine DINOv3 ViT-S/16 vao N16, sf_dino_w: 0.5)
+#   + DirectImgLifter v2 (rayzbin: K=1, nhanh ~10x diffusion, full PA 47.84 / 51.13 / 61.06 / 53.29)
+#   + MODEL.if_lift_geom4: True (bom hinh hoc xuong lift_crop, std3, bdir, blen, g vao h_root/h_pose/h_shape o L0..L3)
+# Chay:
+#   python main/train.py --cfg ./config/train_ifgate_v1_dinov3_rayzbin_geom4.yml --exp_name ifgate_v1_dinov3_rayzbin_geom4 --gpu 0
+#   python -u main/test_student_3dpw_sets.py --cfg ./config/train_ifgate_v1_dinov3_rayzbin_geom4.yml --ckpt experiment/ifgate_v1_dinov3_rayzbin_geom4/checkpoint/last.pth.tar --sets 3dpw,3dpw-oc,3dpw-pc,3dpw-crowd --ocpc_mode all --gpu 0
+#   python -u main/test_student_3dpw_sets.py --cfg ./config/train_ifgate_v1_dinov3_rayzbin_geom4.yml --ckpt experiment/ifgate_v1_dinov3_rayzbin_geom4/checkpoint/best.pth.tar --sets 3dpw,3dpw-oc,3dpw-pc,3dpw-crowd --ocpc_mode all --gpu 0
+# =====================================================================
+
+update_bbox: True
+DATASET:
+  train_list: ['Human36M', 'MuCo', 'MSCOCO', 'CrowdPose']   # Student giu 4 bo (0% overlap voi 4 tap test)
+  test_list: ['3dpw']          # moi epoch danh gia 3dpw; 4 tap test o last.pth.tar (va best.pth.tar)
+  pw3d_ocpc_test_only: False
+  workers: 8
+  pw3d_2d_source: 'openpose'   # test: OpenPose (3DPW / OC / PC), Higher-HRNet (Crowd); train: GT + PoseFix
+  halpe26_conf_thr: 0.3
+  lift_soft_conf: False
+  h36m_2d_source: 'gt_posefix'
+  muco_2d_source: 'gt_posefix'
+  coco_2d_source: 'gt_posefix'
+  crowdpose_2d_source: 'gt_posefix'
+  jotr_strict: True
+  fix_crowdpose_flip: True     # sua bug crowdpose_flip_pairs trao Hong <-> Co tay khi do_flip=True
+  posefix_scale: 1.0
+  posefix_fast: True
+  fusekin_unified: True
+
+MODEL:
+  name: 'student'              # dung Student_Trainer; model that su = IFNet qua if_e2e
+  if_e2e: True                 # FuseKin IF-Gate (uu tien cao nhat trong models.ARTS.get_model)
+  if_drop3d_sample: 0.35
+  if_drop3d_joint: 0.15
+  if_surf_evid: True           # bom bang chung be mat mat truoc V_own * MLP([xy, D_front, P_part]) vao khop lo ro
+  if_lift_geom4: True          # bom hinh hoc xuong (lift_crop, std3, bdir, blen, g) vao h_root/h_pose/h_shape o L0..L3
+  sf_e2e: False
+  sf_ccff: True                # [§113] tron da muc kieu CCFF (N8 / N16 / N32)
+  sf_ccff_n32_layer: 2         # tang L2 doc N32 (32x32)
+  sf_ccff_csp_n: 2
+  sf_front_aux: True           # FrontSurfHead tren N16: V_own + D_front + P_part (15 lop)
+  sf_lift_noise_h36m: True
+  sf_lift_noise_all: True
+  sf_lift_noise_prob: 0.7
+  sf_lift_noise_other_prob: 0.45
+  sf_lift_noise_bone_p: 0.25
+  sf_lift_noise_tilt_std: 0.20
+  sf_lift_noise_rot_deg: 15.0
+  v11_e2e: True
+  v11_dim: 256
+  v11_enc_layers: 3
+  v11_dec_layers: 4
+  v11_joint_drop: 0.1
+  v11_rr_corrupt_prob: 0.3
+  v11_bi_attn: True            # Cross-Attention 2 chieu Anh <-> Khop
+  v10_vposer_ckpt: 'data_final/base_data/human_model_files/smpl/VPOSER_CKPT'
+  v10_j17_all_w: 1.0           # SmoothL1 ngoai AWL cho khop H36M-17 cua mesh SMPL o L0..L2
+  v10_cam_bbox: True           # CLIFF: cam_bbox -> token khop + root + cam
+  v10_proj_grad: True          # loss chieu 2D co grad vao pose + bu view_rot(-dx, -dy)
+  v10_rr_loss_w: 0.2           # giam sat JRE (r3D, r2D)
+  v10_rr_tau3d: 0.08
+  v10_rr_tau2d: 0.08
+  imglift_checkpoint: 'experiment/direct_lifter_no3dpw_128k_occ_zmask_rayzbin/checkpoint/last.pth.tar'
+  imglift_K: 1                 # DirectImgLifter v2 (1 buoc forward, khong diffusion)
+  imglift_S: 1
+  v9_reproj_w: 0.0
+  resnet_type: 50
+  hpe_dim: 256
+  backbone_pretrained: 'simplebaseline'
+  pose2d_checkpoint: 'experiment/pretrained/pose_resnet_50_256x192.pth.tar'
+  student_use_kd: False
+  init_student_from_teacher: False
+  v7_anchor: False
+  v7_no_pose_param_loss: False
+  v7_no_privileged: True
+  v5_ctx_loss_w: 1.0
+  v3_bb_finetune: True
+  v3_bb_lr_scale: 1.0
+  v3_bb_heatmap: True
+  v3_heatmap_sigma: 2.0
+  v3_refine_gamma: 0.85
+  v3_pose2d_noise_prob: 0.0
+
+TRAIN:
+  print_freq: 20
+  batch_size: 64               # 1 GPU
+  shuffle: True
+  mix_mode: 'ratio'
+  dataset_ratio: [0.25, 0.25, 0.25, 0.25]   # Human36M, MuCo, MSCOCO, CrowdPose
+  samples_per_epoch: 128000    # 2000 iter / epoch
+  begin_epoch: 1
+  end_epoch: 20
+  scheduler: 'step'
+  lr: 0.0001
+  lr_step: [8, 12, 15, 18]
+  lr_factor: 0.5
+  warmup_epochs: 0
+  min_lr: 0.000001
+  optimizer: 'adamw'
+  weight_decay: 0.0001
+  sup3d_mocap_only: True       # loss 3D AWL chi tren Human36M / MuCo
+  sup3d_pseudo_skel_w: 0.3     # [§137 psmesh] bat 0.3 cho khop SMPL tren COCO / CrowdPose
+  sup3d_pseudo_mesh_j3d_w: 0.0
+  sf_sign_w: 0.0
+  sf_occ_paste_prob: 0.35      # dan che khuat online trong batch vao backbone Student
+  sf_front_w: 0.4              # trong so _sf_front_loss
+  sf_nce_w: 0.0
+  sf_dino_w: 0.5               # [ifgate_v1_dinov3] KD cosine DINOv3 ViT-S/16 dong bang vao N16
+  sf_dino_ckpt: 'experiment/pretrained/dinov3_vits16_pretrain_lvd1689m-08c60483.pth'
+  sf_dino_repo: 'dinov3'
+  sf_dino_dim: 384
+  sf_dino_mask_occ: False
+  sup2d_hand_label: True
+  sup2d_aux_hand: True
+  sup_norm_valid: True
+  wandb: True
+
+TEST:
+  batch_size: 64
+  shuffle: False
+  select_dataset: '3dpw'
+  save_best_per_set: False
+  final_test_list: []
